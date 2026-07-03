@@ -24,6 +24,46 @@ func TestUsageSummaryResultEmitsEmptyProjectsMap(t *testing.T) {
 	assert.Contains(t, string(b), `"projects":{}`)
 }
 
+func TestFoldBranchTotals(t *testing.T) {
+	t.Parallel()
+	daily := []db.DailyUsageEntry{
+		{
+			Date: "2026-05-14",
+			BranchBreakdowns: []db.BranchBreakdown{
+				{Project: "proj-a", Branch: "main", InputTokens: 100, Cost: money.MustParseDollars("1.0")},
+				{Project: "proj-a", Branch: "", InputTokens: 10, Cost: money.MustParseDollars("0.1")},
+			},
+		},
+		{
+			Date: "2026-05-15",
+			BranchBreakdowns: []db.BranchBreakdown{
+				{Project: "proj-a", Branch: "main", InputTokens: 200, Cost: money.MustParseDollars("2.0")},
+				{Project: "proj-b", Branch: "main", InputTokens: 50, Cost: money.MustParseDollars("0.5")},
+			},
+		},
+	}
+
+	got, err := foldBranchTotals(daily)
+	require.NoError(t, err)
+
+	assert.Equal(t, []BranchTotal{
+		{Project: "proj-a", Branch: "main", InputTokens: 300, Cost: money.MustParseDollars("3.0")},
+		{Project: "proj-b", Branch: "main", InputTokens: 50, Cost: money.MustParseDollars("0.5")},
+		{Project: "proj-a", Branch: "", InputTokens: 10, Cost: money.MustParseDollars("0.1")},
+	}, got, "sums per (project, branch) across days, sorted by cost desc")
+}
+
+func TestFoldBranchTotalsEmpty(t *testing.T) {
+	t.Parallel()
+	got, err := foldBranchTotals(nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	got, err = foldBranchTotals([]db.DailyUsageEntry{{Date: "2026-05-14"}})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
 func TestComputeCacheStats_SavingsPassThrough(t *testing.T) {
 	t.Parallel()
 	// SavingsVsUncached is computed per-model in the DB layer;

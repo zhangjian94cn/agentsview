@@ -24,6 +24,7 @@ import AttributionPanel from "./AttributionPanel.svelte";
 import { settings } from "../../stores/settings.svelte.js";
 import { usage } from "../../stores/usage.svelte.js";
 import { usageChartColorMaps } from "../../utils/usageChartColors.js";
+import { branchFilterToken } from "../../branchFilters.js";
 
 function summaryWithAgents(agents: string[]): UsageSummaryResponse {
   return {
@@ -39,6 +40,7 @@ function summaryWithAgents(agents: string[]): UsageSummaryResponse {
     daily: [],
     projectTotals: [],
     modelTotals: [],
+    branchTotals: [],
     agentTotals: agents.map((agent, i) => ({
       agent,
       inputTokens: 60 - i * 20,
@@ -157,6 +159,57 @@ describe("AttributionPanel agent exclusion", () => {
     unmount(component);
   });
 });
+
+function usageSummary(): UsageSummaryResponse {
+  return {
+    from: "2024-01-01",
+    to: "2024-01-31",
+    totals: {
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      totalCost: testMoney(12),
+    },
+    daily: [],
+    projectTotals: [],
+    modelTotals: [],
+    agentTotals: [],
+    branchTotals: [
+      {
+        project: "alpha",
+        branch: "main",
+        inputTokens: 60,
+        outputTokens: 30,
+        cacheCreationTokens: 0,
+        cacheReadTokens: 0,
+        cost: testMoney(8),
+      },
+      {
+        project: "alpha",
+        branch: "dev",
+        inputTokens: 40,
+        outputTokens: 20,
+        cacheCreationTokens: 0,
+        cacheReadTokens: 0,
+        cost: testMoney(4),
+      },
+    ],
+    sessionCounts: {
+      total: 2,
+      byProject: { alpha: 2 },
+      byAgent: {},
+    },
+    cacheStats: {
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      uncachedInputTokens: 100,
+      outputTokens: 50,
+      hitRate: 0,
+      savingsVsUncached: testMoney(0),
+    },
+  };
+}
 
 describe("AttributionPanel project identity", () => {
   beforeEach(() => {
@@ -337,6 +390,48 @@ describe("AttributionPanel colors", () => {
       "rgb(255, 127, 14)",
       "rgb(31, 119, 180)",
     ]);
+    unmount(component);
+  });
+});
+
+describe("AttributionPanel branch mode", () => {
+  beforeEach(() => {
+    usage.summary = usageSummary();
+    usage.toggles.attribution.groupBy = "branch";
+    usage.toggles.attribution.view = "list";
+  });
+
+  afterEach(() => {
+    usage.summary = null;
+    usage.toggles.attribution.groupBy = "project";
+    usage.excludedGitBranch = "";
+    document.body.innerHTML = "";
+    vi.restoreAllMocks();
+  });
+
+  it("routes a branch row click into the branch exclusion toggle", async () => {
+    const spy = vi
+      .spyOn(usage, "toggleBranch")
+      .mockImplementation(() => {});
+    const component = mountPanel();
+    await tick();
+
+    const row = Array.from(
+      document.querySelectorAll<HTMLDivElement>(".list-row"),
+    ).find((r) => r.textContent?.includes("alpha/dev"));
+    expect(row).toBeTruthy();
+    row?.click();
+    await tick();
+
+    expect(spy).toHaveBeenCalledWith(branchFilterToken("alpha", "dev"));
+    unmount(component);
+  });
+
+  it("shows the click-to-hide hint in branch mode", async () => {
+    const component = mountPanel();
+    await tick();
+
+    expect(document.querySelector(".hint")).toBeTruthy();
     unmount(component);
   });
 });

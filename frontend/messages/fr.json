@@ -813,6 +813,7 @@
   "analytics_skill_trend_empty": "Aucune donnée d'utilisation des skills",
   "usage_model": "Modèle",
   "usage_models": "Modèles",
+  "usage_branch": "Branche",
   "usage_mode_label": "Mesure de consommation",
   "usage_mode_cost": "Coût",
   "usage_mode_tokens": "Tokens",

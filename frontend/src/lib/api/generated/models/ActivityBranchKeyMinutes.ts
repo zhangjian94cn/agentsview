@@ -2,7 +2,7 @@
 /* istanbul ignore file */
 /* tslint:disable */
 /* eslint-disable */
-import type { MoneyMoney } from "./MoneyMoney";
+import type { MoneyMoney } from './MoneyMoney';
 export type ActivityBranchKeyMinutes = {
   agent_minutes: number;
   automated_agent_minutes: number;

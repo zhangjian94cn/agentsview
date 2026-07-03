@@ -4,6 +4,10 @@
     type GroupBy,
     type AttributionView,
   } from "../../stores/usage.svelte.js";
+  import {
+    branchFilterToken,
+    branchLabel,
+  } from "../../branchFilters.js";
   import Treemap from "./Treemap.svelte";
   import { m } from "../../i18n/index.js";
   import { formatMoney, moneyFromMicrodollars } from "../../money.js";
@@ -24,6 +28,7 @@
   const groupBy = $derived(usage.toggles.attribution.groupBy);
   const view = $derived(usage.toggles.attribution.view);
   const isTokenMode = $derived(usage.mode === "token");
+  const noBranchLabel = $derived(m.shared_no_branch());
 
   interface Row {
     id: string;
@@ -58,6 +63,14 @@
         value: isTokenMode
           ? sumSelectedTokens(m, usage.selectedTokenTypes)
           : m.cost.microdollars,
+      }));
+    } else if (groupBy === "branch") {
+      items = s.branchTotals.map((b) => ({
+        id: branchFilterToken(b.project, b.branch),
+        label: branchLabel(b.project, b.branch, noBranchLabel),
+        value: isTokenMode
+          ? sumSelectedTokens(b, usage.selectedTokenTypes)
+          : b.cost.microdollars,
       }));
     } else {
       items = s.agentTotals.map((a) => ({
@@ -103,8 +116,10 @@
       usage.toggleProjectKey(id);
     } else if (groupBy === "agent") {
       usage.toggleAgent(id);
-    } else {
+    } else if (groupBy === "model") {
       usage.toggleModel(id);
+    } else if (groupBy === "branch") {
+      usage.toggleBranch(id);
     }
   }
 
@@ -146,6 +161,13 @@
           onclick={() => handleGroupByChange("agent")}
         >
           {m.analytics_col_agent()}
+        </button>
+        <button
+          class="toggle-btn"
+          class:active={groupBy === "branch"}
+          onclick={() => handleGroupByChange("branch")}
+        >
+          {m.usage_branch()}
         </button>
       </div>
       <div class="segment-toggle">

@@ -3167,6 +3167,12 @@ func appendDuckUsageSessionFilterClauses(
 		where, args, "s.project", f.ExcludedProjectFilterLabels(), false,
 	)
 	where, args = appendDuckUsageCSVFilter(where, args, "s.agent", f.ExcludeAgent, false)
+	if f.ExcludeGitBranch != "" {
+		var clause string
+		clause, args = db.BranchPairExcludeClauseArgs(
+			"s.project", "s.git_branch", f.ExcludeGitBranch, args)
+		where += "\n\t\t\tAND " + clause
+	}
 	if sessionID != "" {
 		where += "\n\t\t\tAND s.id = ?"
 		args = append(args, sessionID)
@@ -3229,6 +3235,7 @@ SELECT
 	'' AS project,
 	'cursor' AS agent,
 	'' AS machine,
+	'' AS git_branch,
 	0 AS user_message_count,
 	cu.is_headless AS is_automated,
 	'' AS display_name,
@@ -3305,6 +3312,7 @@ func duckUsageRawSQL(f db.UsageFilter, sessionID string) (string, []any) {
 				COALESCE(TRY_CAST(json_extract_string(m.token_usage, '$.reasoning_tokens') AS BIGINT), 0) AS reasoning_tokens,
 				NULL AS cost_microdollars, '' AS cost_source,
 			s.project AS project, s.agent AS agent, s.machine AS machine,
+			s.git_branch AS git_branch,
 			s.user_message_count AS user_message_count, s.is_automated AS is_automated,
 			COALESCE(s.display_name, s.session_name, s.first_message, s.project, s.id) AS display_name,
 			s.started_at AS started_at,
@@ -3329,6 +3337,7 @@ func duckUsageRawSQL(f db.UsageFilter, sessionID string) (string, []any) {
 				ue.cost_microdollars AS cost_microdollars,
 				ue.cost_source AS cost_source,
 			s.project AS project, s.agent AS agent, s.machine AS machine,
+			s.git_branch AS git_branch,
 			s.user_message_count AS user_message_count, s.is_automated AS is_automated,
 			COALESCE(s.display_name, s.session_name, s.first_message, s.project, s.id) AS display_name,
 			s.started_at AS started_at,
@@ -3383,7 +3392,8 @@ func duckCursorUsageRowsSQLForBounds(
 	// must exclude them entirely rather than let them leak into totals.
 	if len(f.ProjectFilterLabels()) > 0 ||
 		len(f.ExcludedProjectFilterLabels()) > 0 ||
-		f.Machine != "" || f.GitBranch != "" || f.MinUserMessages > 0 ||
+		f.Machine != "" || f.GitBranch != "" || f.ExcludeGitBranch != "" ||
+		f.MinUserMessages > 0 ||
 		f.ExcludeOneShot || hasTermFilter ||
 		f.ActiveSince != "" {
 		return "", nil, false
@@ -3585,6 +3595,7 @@ type duckUsageAggregateRow struct {
 	agent          string
 	machine        string
 	model          string
+	gitBranch      string
 	priceModel     string
 	source         string
 	messageOrdinal sql.NullInt64
@@ -3814,15 +3825,19 @@ func (s *Store) forEachDailyUsageAggregateRow(
 	cte, args := duckDailyUsageCTE(f)
 	machineSelect := "'' AS machine"
 	machineOrder := ""
+	branchSelect := "'' AS git_branch"
+	branchOrder := ""
 	if f.Breakdowns {
 		machineSelect = "machine"
 		machineOrder = ", machine ASC"
+		branchSelect = "git_branch"
+		branchOrder = ", git_branch ASC"
 	}
 	// Keep one result per deduplicated usage row. CostForTokens quantizes each
 	// row to whole microdollars; grouping token counts before that boundary can
 	// turn several unrepresentable sub-microdollar rows into stored cost.
 	query := cte + `
-		SELECT session_id, local_date, project, agent, ` + machineSelect + `, model, price_model,
+		SELECT session_id, local_date, project, agent, ` + machineSelect + `, model, ` + branchSelect + `, price_model,
 			source, message_ordinal,
 			input_tokens_norm AS input_tokens,
 			output_tokens_norm AS output_tokens,
@@ -3842,7 +3857,7 @@ func (s *Store) forEachDailyUsageAggregateRow(
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source = 'copilot-reported' THEN cost_microdollars ELSE 0 END AS authoritative_cost,
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source = 'copilot-reported' THEN 1 ELSE 0 END AS authoritative_cost_rows
 		FROM usage_localized
-		ORDER BY session_id ASC, local_date ASC, project ASC, agent ASC` + machineOrder + `, model ASC, price_model ASC, ts ASC, COALESCE(message_ordinal, -1) ASC, source ASC, usage_dedup_key ASC`
+		ORDER BY session_id ASC, local_date ASC, project ASC, agent ASC` + machineOrder + `, model ASC` + branchOrder + `, price_model ASC, ts ASC, COALESCE(message_ordinal, -1) ASC, source ASC, usage_dedup_key ASC`
 	rows, err := s.queryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("querying duckdb daily usage aggregates: %w", err)
@@ -3852,7 +3867,7 @@ func (s *Store) forEachDailyUsageAggregateRow(
 		var r duckUsageAggregateRow
 		if err := rows.Scan(
 			&r.sessionID, &r.date, &r.project, &r.agent, &r.machine, &r.model,
-			&r.priceModel, &r.source, &r.messageOrdinal,
+			&r.gitBranch, &r.priceModel, &r.source, &r.messageOrdinal,
 			&r.inputTok, &r.outputTok, &r.cacheCr, &r.cacheRd,
 			&r.billableInput, &r.billableOutput, &r.billableReason,
 			&r.billableCacheCr, &r.billableCacheRd,
@@ -3880,11 +3895,12 @@ func (s *Store) GetDailyUsage(
 	}
 	rateResolver := export.NewPricingResolver(duckPricingRows(pricing))
 	type usageAccumKey struct {
-		date    string
-		project string
-		agent   string
-		machine string
-		model   string
+		date      string
+		project   string
+		agent     string
+		machine   string
+		model     string
+		gitBranch string
 	}
 	accum := map[usageAccumKey]*duckUsageBucket{}
 	type sessionCost struct {
@@ -3902,7 +3918,7 @@ func (s *Store) GetDailyUsage(
 	err = s.forEachDailyUsageAggregateRow(ctx, f, func(r duckUsageAggregateRow) error {
 		key := usageAccumKey{
 			date: r.date, project: r.project, agent: r.agent,
-			machine: r.machine, model: r.model,
+			machine: r.machine, model: r.model, gitBranch: r.gitBranch,
 		}
 		if r.project != "" {
 			projectLabels[r.project] = true
@@ -3984,7 +4000,10 @@ func (s *Store) GetDailyUsage(
 				if a.machine != b.machine {
 					return a.machine < b.machine
 				}
-				return a.model < b.model
+				if a.model != b.model {
+					return a.model < b.model
+				}
+				return a.gitBranch < b.gitBranch
 			})
 			weights := make([]money.Money, len(keys))
 			for i, key := range keys {
@@ -4019,11 +4038,16 @@ func (s *Store) GetDailyUsage(
 		}
 	}
 
+	type branchMapKey struct {
+		project string
+		branch  string
+	}
 	type dayMaps struct {
 		models    map[string]duckUsageBucket
 		projects  map[string]duckUsageBucket
 		agents    map[string]duckUsageBucket
 		machines  map[string]duckUsageBucket
+		branches  map[branchMapKey]duckUsageBucket
 		totalCost money.Money
 	}
 	days := map[string]*dayMaps{}
@@ -4035,6 +4059,7 @@ func (s *Store) GetDailyUsage(
 				projects: map[string]duckUsageBucket{},
 				agents:   map[string]duckUsageBucket{},
 				machines: map[string]duckUsageBucket{},
+				branches: map[branchMapKey]duckUsageBucket{},
 			}
 			days[key.date] = day
 		}
@@ -4054,6 +4079,12 @@ func (s *Store) GetDailyUsage(
 				return db.DailyUsageResult{}, err
 			}
 			if err := addUsageBucket(day.machines, key.machine, *b); err != nil {
+				return db.DailyUsageResult{}, err
+			}
+			if err := addUsageBucket(day.branches, branchMapKey{
+				project: key.project,
+				branch:  key.gitBranch,
+			}, *b); err != nil {
 				return db.DailyUsageResult{}, err
 			}
 		}
@@ -4121,6 +4152,28 @@ func (s *Store) GetDailyUsage(
 					},
 				)
 			}
+			branchBreakdowns := make([]db.BranchBreakdown, 0, len(day.branches))
+			for bk, b := range day.branches {
+				branchBreakdowns = append(branchBreakdowns, db.BranchBreakdown{
+					Project:             bk.project,
+					Branch:              bk.branch,
+					InputTokens:         b.inputTok,
+					OutputTokens:        b.outputTok,
+					CacheCreationTokens: b.cacheCr,
+					CacheReadTokens:     b.cacheRd,
+					Cost:                b.cost,
+				})
+			}
+			sort.Slice(branchBreakdowns, func(i, j int) bool {
+				if branchBreakdowns[i].Cost.Microdollars != branchBreakdowns[j].Cost.Microdollars {
+					return branchBreakdowns[i].Cost.Microdollars > branchBreakdowns[j].Cost.Microdollars
+				}
+				if branchBreakdowns[i].Project != branchBreakdowns[j].Project {
+					return branchBreakdowns[i].Project < branchBreakdowns[j].Project
+				}
+				return branchBreakdowns[i].Branch < branchBreakdowns[j].Branch
+			})
+			entry.BranchBreakdowns = branchBreakdowns
 		}
 		result.Daily = append(result.Daily, entry)
 		result.Totals.InputTokens += entry.InputTokens
@@ -4166,8 +4219,8 @@ func (s *Store) GetDailyUsage(
 	return result, nil
 }
 
-func addUsageBucket(
-	m map[string]duckUsageBucket, key string, b duckUsageBucket,
+func addUsageBucket[K comparable](
+	m map[K]duckUsageBucket, key K, b duckUsageBucket,
 ) error {
 	cur := m[key]
 	cur.inputTok += b.inputTok

@@ -789,6 +789,7 @@
   "analytics_skill_trend_empty": "스킬 사용 데이터가 없습니다",
   "usage_model": "모델",
   "usage_models": "모델",
+  "usage_branch": "브랜치",
   "usage_mode_label": "사용량 지표",
   "usage_mode_cost": "비용",
   "usage_mode_tokens": "토큰",

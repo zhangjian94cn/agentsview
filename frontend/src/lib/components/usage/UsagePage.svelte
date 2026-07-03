@@ -33,6 +33,7 @@
   import SessionFilterControl from "../filters/SessionFilterControl.svelte";
   import SessionActiveFilters from "../filters/SessionActiveFilters.svelte";
   import FilterDropdown from "./FilterDropdown.svelte";
+  import { branchLabel, BRANCH_LIST_SEP } from "../../branchFilters.js";
   import RefreshControl from "../shared/RefreshControl.svelte";
   import UsageModePicker from "./UsageModePicker.svelte";
   import TokenTypePicker from "./TokenTypePicker.svelte";
@@ -73,6 +74,14 @@
       count: a.session_count,
     })),
   );
+
+  const branchItems = $derived(
+    usage.branches.map((b) => ({
+      name: b.token,
+      label: branchLabel(b.project, b.branch, m.shared_no_branch()),
+    })),
+  );
+
 
   const earliestSession = $derived(sync.stats?.earliest_session ?? null);
 
@@ -195,7 +204,7 @@
   // apply params that are actually present in the URL.
   const USAGE_FILTER_KEYS = new Set([
     "from", "to", "window_days",
-    "model", "exclude_model", "exclude_agent",
+    "model", "exclude_model", "exclude_agent", "exclude_git_branch",
   ]);
   const SESSION_FILTER_KEYS = new Set([
     "project", "machine", "git_branch", "agent",
@@ -362,6 +371,11 @@
         usage.excludedAgents = newExAgent;
         changed = true;
       }
+      const newExBranch = params["exclude_git_branch"] ?? "";
+      if (newExBranch !== usage.excludedGitBranch) {
+        usage.excludedGitBranch = newExBranch;
+        changed = true;
+      }
       if (usage.excludedModels) {
         usage.excludedModels = "";
         changed = true;
@@ -390,6 +404,7 @@
       excludedProjects: usage.excludedProjects,
       excludedProjectKeys: usage.excludedProjectKeys,
       excludedAgents: usage.excludedAgents,
+      excludedGitBranch: usage.excludedGitBranch,
       excludedModels: usage.excludedModels,
       selectedModels: usage.selectedModels,
     };
@@ -430,6 +445,7 @@
     // The Agent dropdown reads sessions.agents, which is otherwise loaded
     // lazily by the sidebar filter control; a direct /usage visit needs it too.
     sessions.loadAgents();
+    usage.loadBranches();
     // SSE events only flag new data; RefreshControl owns the periodic refresh
     // and the manual button. The initial and filter-change fetches run from the
     // effects above once URL/filter state is hydrated.
@@ -509,6 +525,17 @@
         onSelectAll={() => usage.selectAllModels()}
         onDeselectAll={() =>
           usage.deselectAllModels(modelItems.map((m) => m.name))}
+      />
+
+      <FilterDropdown
+        label={m.usage_branch()}
+        items={branchItems}
+        excludedCsv={usage.excludedGitBranch}
+        separator={BRANCH_LIST_SEP}
+        onToggle={(token) => usage.toggleBranch(token)}
+        onSelectAll={() => usage.selectAllBranches()}
+        onDeselectAll={() =>
+          usage.deselectAllBranches(branchItems.map((b) => b.name))}
       />
 
       <RefreshControl
