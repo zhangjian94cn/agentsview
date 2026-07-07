@@ -784,15 +784,10 @@ WHERE %s`
 func pgCursorUsageRowsSQLForBounds(
 	pb *paramBuilder, f db.UsageFilter, b pgUsageBounds,
 ) (string, bool) {
+	// Any explicit termination filter other than "all" drops cursor rows,
+	// even values the session-row path would ignore as unrecognized.
 	hasTermFilter := f.Termination != "" && f.Termination != "all"
-	// Cursor usage rows carry no project or git branch and bypass the session
-	// filter, so any filter they cannot satisfy (project, machine, branch)
-	// must exclude them entirely rather than let them leak into totals.
-	if len(f.ProjectFilterLabels()) > 0 ||
-		len(f.ExcludedProjectFilterLabels()) > 0 ||
-		f.Machine != "" || f.GitBranch != "" || f.ExcludeGitBranch != "" ||
-		f.MinUserMessages > 0 ||
-		f.ExcludeOneShot || hasTermFilter || f.ActiveSince != "" {
+	if f.RequiresSessionScope() || hasTermFilter {
 		return "", false
 	}
 	if f.Agent != "" {
@@ -1411,29 +1406,6 @@ func sortedStringSetKeys(set map[string]struct{}) []string {
 	return out
 }
 
-type usageBucket struct {
-	inputTok  int
-	outputTok int
-	cacheCr   int
-	cacheRd   int
-	cost      money.Money
-}
-
-func addUsageBucket[K comparable](m map[K]usageBucket, key K, b usageBucket) error {
-	cur := m[key]
-	cur.inputTok += b.inputTok
-	cur.outputTok += b.outputTok
-	cur.cacheCr += b.cacheCr
-	cur.cacheRd += b.cacheRd
-	var err error
-	cur.cost, err = money.Add(cur.cost, b.cost)
-	if err != nil {
-		return fmt.Errorf("summing pg usage breakdown cost: %w", err)
-	}
-	m[key] = cur
-	return nil
-}
-
 // GetDailyUsage returns token usage and cost aggregated by day.
 func (s *Store) GetDailyUsage(
 	ctx context.Context, f db.UsageFilter,
@@ -1471,7 +1443,7 @@ func (s *Store) GetDailyUsage(
 		estimated     map[accumKey]money.Money
 		authoritative *money.Money
 	}
-	accum := make(map[accumKey]*usageBucket)
+	accum := make(map[accumKey]*db.UsageBucket)
 	sessionCosts := make(map[string]sessionCost)
 	useAuthoritativeCost := f.Model == "" && f.ExcludeModel == ""
 	seen := make(map[pgUsageDedupToken]struct{})
@@ -1544,13 +1516,13 @@ func (s *Store) GetDailyUsage(
 		}
 		b, ok := accum[key]
 		if !ok {
-			b = &usageBucket{}
+			b = &db.UsageBucket{}
 			accum[key] = b
 		}
-		b.inputTok += inputTok
-		b.outputTok += outputTok
-		b.cacheCr += cacheCrTok
-		b.cacheRd += cacheRdTok
+		b.InputTok += inputTok
+		b.OutputTok += outputTok
+		b.CacheCr += cacheCrTok
+		b.CacheRd += cacheRdTok
 
 		sc := sessionCosts[r.sessionID]
 		if sc.estimated == nil {
@@ -1613,10 +1585,10 @@ func (s *Store) GetDailyUsage(
 			for i, key := range keys {
 				b := accum[key]
 				if b == nil {
-					b = &usageBucket{}
+					b = &db.UsageBucket{}
 					accum[key] = b
 				}
-				b.cost, err = money.Add(b.cost, costs[i])
+				b.Cost, err = money.Add(b.Cost, costs[i])
 				if err != nil {
 					return db.DailyUsageResult{}, fmt.Errorf(
 						"summing allocated pg daily usage cost: %w", err)
@@ -1626,10 +1598,10 @@ func (s *Store) GetDailyUsage(
 			for key, cost := range sc.estimated {
 				b := accum[key]
 				if b == nil {
-					b = &usageBucket{}
+					b = &db.UsageBucket{}
 					accum[key] = b
 				}
-				b.cost, err = money.Add(b.cost, cost)
+				b.Cost, err = money.Add(b.Cost, cost)
 				if err != nil {
 					return db.DailyUsageResult{}, fmt.Errorf(
 						"summing estimated pg daily usage cost: %w", err)
@@ -1658,11 +1630,11 @@ func (s *Store) GetDailyUsage(
 				ma = &modelAccum{}
 				dm[dmk] = ma
 			}
-			ma.inputTok += b.inputTok
-			ma.outputTok += b.outputTok
-			ma.cacheCr += b.cacheCr
-			ma.cacheRd += b.cacheRd
-			ma.cost, err = money.Add(ma.cost, b.cost)
+			ma.inputTok += b.InputTok
+			ma.outputTok += b.OutputTok
+			ma.cacheCr += b.CacheCr
+			ma.cacheRd += b.CacheRd
+			ma.cost, err = money.Add(ma.cost, b.Cost)
 			if err != nil {
 				return db.DailyUsageResult{}, fmt.Errorf(
 					"summing pg daily model cost: %w", err)
@@ -1756,7 +1728,7 @@ func (s *Store) GetDailyUsage(
 
 		var aiCredits float64
 		for key, b := range accum {
-			aiCredits += db.AICreditsFromCost(key.agent, b.cost)
+			aiCredits += db.AICreditsFromCost(key.agent, b.Cost)
 		}
 		if aiCredits > 0 {
 			totals.CopilotAICredits = aiCredits
@@ -1795,38 +1767,38 @@ func (s *Store) GetDailyUsage(
 		branch  string
 	}
 	type dayMaps struct {
-		models   map[string]usageBucket
-		projects map[string]usageBucket
-		agents   map[string]usageBucket
-		machines map[string]usageBucket
-		branches map[branchMapKey]usageBucket
+		models   map[string]db.UsageBucket
+		projects map[string]db.UsageBucket
+		agents   map[string]db.UsageBucket
+		machines map[string]db.UsageBucket
+		branches map[branchMapKey]db.UsageBucket
 	}
 	days := make(map[string]*dayMaps, 64)
 	for key, b := range accum {
 		dm, ok := days[key.date]
 		if !ok {
 			dm = &dayMaps{
-				models:   make(map[string]usageBucket, 4),
-				projects: make(map[string]usageBucket, 8),
-				agents:   make(map[string]usageBucket, 4),
-				machines: make(map[string]usageBucket, 4),
-				branches: make(map[branchMapKey]usageBucket, 8),
+				models:   make(map[string]db.UsageBucket, 4),
+				projects: make(map[string]db.UsageBucket, 8),
+				agents:   make(map[string]db.UsageBucket, 4),
+				machines: make(map[string]db.UsageBucket, 4),
+				branches: make(map[branchMapKey]db.UsageBucket, 8),
 			}
 			days[key.date] = dm
 		}
-		if err := addUsageBucket(dm.models, key.model, *b); err != nil {
+		if err := db.AddUsageBucket(dm.models, key.model, *b); err != nil {
 			return db.DailyUsageResult{}, err
 		}
-		if err := addUsageBucket(dm.projects, key.project, *b); err != nil {
+		if err := db.AddUsageBucket(dm.projects, key.project, *b); err != nil {
 			return db.DailyUsageResult{}, err
 		}
-		if err := addUsageBucket(dm.agents, key.agent, *b); err != nil {
+		if err := db.AddUsageBucket(dm.agents, key.agent, *b); err != nil {
 			return db.DailyUsageResult{}, err
 		}
-		if err := addUsageBucket(dm.machines, key.machine, *b); err != nil {
+		if err := db.AddUsageBucket(dm.machines, key.machine, *b); err != nil {
 			return db.DailyUsageResult{}, err
 		}
-		if err := addUsageBucket(dm.branches, branchMapKey{
+		if err := db.AddUsageBucket(dm.branches, branchMapKey{
 			project: key.project,
 			branch:  key.gitBranch,
 		}, *b); err != nil {
@@ -1857,8 +1829,8 @@ func (s *Store) GetDailyUsage(
 		sort.Slice(modelNames, func(i, j int) bool {
 			left := dm.models[modelNames[i]]
 			right := dm.models[modelNames[j]]
-			if left.cost.Microdollars != right.cost.Microdollars {
-				return left.cost.Microdollars > right.cost.Microdollars
+			if left.Cost.Microdollars != right.Cost.Microdollars {
+				return left.Cost.Microdollars > right.Cost.Microdollars
 			}
 			return modelNames[i] < modelNames[j]
 		})
@@ -1866,22 +1838,22 @@ func (s *Store) GetDailyUsage(
 		mbd := make([]db.ModelBreakdown, 0, len(modelNames))
 		for _, m := range modelNames {
 			b := dm.models[m]
-			entry.InputTokens += b.inputTok
-			entry.OutputTokens += b.outputTok
-			entry.CacheCreationTokens += b.cacheCr
-			entry.CacheReadTokens += b.cacheRd
-			entry.TotalCost, err = money.Add(entry.TotalCost, b.cost)
+			entry.InputTokens += b.InputTok
+			entry.OutputTokens += b.OutputTok
+			entry.CacheCreationTokens += b.CacheCr
+			entry.CacheReadTokens += b.CacheRd
+			entry.TotalCost, err = money.Add(entry.TotalCost, b.Cost)
 			if err != nil {
 				return db.DailyUsageResult{}, fmt.Errorf(
 					"summing pg breakdown entry cost: %w", err)
 			}
 			mbd = append(mbd, db.ModelBreakdown{
 				ModelName:           m,
-				InputTokens:         b.inputTok,
-				OutputTokens:        b.outputTok,
-				CacheCreationTokens: b.cacheCr,
-				CacheReadTokens:     b.cacheRd,
-				Cost:                b.cost,
+				InputTokens:         b.InputTok,
+				OutputTokens:        b.OutputTok,
+				CacheCreationTokens: b.CacheCr,
+				CacheReadTokens:     b.CacheRd,
+				Cost:                b.Cost,
 			})
 		}
 		entry.ModelBreakdowns = mbd
@@ -1890,11 +1862,11 @@ func (s *Store) GetDailyUsage(
 		for p, b := range dm.projects {
 			pbd = append(pbd, db.ProjectBreakdown{
 				Project:             p,
-				InputTokens:         b.inputTok,
-				OutputTokens:        b.outputTok,
-				CacheCreationTokens: b.cacheCr,
-				CacheReadTokens:     b.cacheRd,
-				Cost:                b.cost,
+				InputTokens:         b.InputTok,
+				OutputTokens:        b.OutputTok,
+				CacheCreationTokens: b.CacheCr,
+				CacheReadTokens:     b.CacheRd,
+				Cost:                b.Cost,
 			})
 		}
 		sort.Slice(pbd, func(i, j int) bool {
@@ -1909,11 +1881,11 @@ func (s *Store) GetDailyUsage(
 		for a, b := range dm.agents {
 			abd = append(abd, db.AgentBreakdown{
 				Agent:               a,
-				InputTokens:         b.inputTok,
-				OutputTokens:        b.outputTok,
-				CacheCreationTokens: b.cacheCr,
-				CacheReadTokens:     b.cacheRd,
-				Cost:                b.cost,
+				InputTokens:         b.InputTok,
+				OutputTokens:        b.OutputTok,
+				CacheCreationTokens: b.CacheCr,
+				CacheReadTokens:     b.CacheRd,
+				Cost:                b.Cost,
 			})
 		}
 		sort.Slice(abd, func(i, j int) bool {
@@ -1930,11 +1902,11 @@ func (s *Store) GetDailyUsage(
 		for machine, b := range dm.machines {
 			machineBreakdowns = append(machineBreakdowns, db.MachineBreakdown{
 				MachineName:         machine,
-				InputTokens:         b.inputTok,
-				OutputTokens:        b.outputTok,
-				CacheCreationTokens: b.cacheCr,
-				CacheReadTokens:     b.cacheRd,
-				Cost:                b.cost,
+				InputTokens:         b.InputTok,
+				OutputTokens:        b.OutputTok,
+				CacheCreationTokens: b.CacheCr,
+				CacheReadTokens:     b.CacheRd,
+				Cost:                b.Cost,
 			})
 		}
 		sort.Slice(machineBreakdowns, func(i, j int) bool {
@@ -1950,22 +1922,14 @@ func (s *Store) GetDailyUsage(
 			bbd = append(bbd, db.BranchBreakdown{
 				Project:             bk.project,
 				Branch:              bk.branch,
-				InputTokens:         b.inputTok,
-				OutputTokens:        b.outputTok,
-				CacheCreationTokens: b.cacheCr,
-				CacheReadTokens:     b.cacheRd,
-				Cost:                b.cost,
+				InputTokens:         b.InputTok,
+				OutputTokens:        b.OutputTok,
+				CacheCreationTokens: b.CacheCr,
+				CacheReadTokens:     b.CacheRd,
+				Cost:                b.Cost,
 			})
 		}
-		sort.Slice(bbd, func(i, j int) bool {
-			if bbd[i].Cost.Microdollars != bbd[j].Cost.Microdollars {
-				return bbd[i].Cost.Microdollars > bbd[j].Cost.Microdollars
-			}
-			if bbd[i].Project != bbd[j].Project {
-				return bbd[i].Project < bbd[j].Project
-			}
-			return bbd[i].Branch < bbd[j].Branch
-		})
+		db.SortBranchBreakdowns(bbd)
 		entry.BranchBreakdowns = bbd
 
 		daily = append(daily, entry)

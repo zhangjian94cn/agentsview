@@ -19,12 +19,6 @@
   }
 
   let { colorMap }: Props = $props();
-
-  function fmtPct(v: number, total: number): string {
-    if (total <= 0) return "";
-    return `${((v / total) * 100).toFixed(1)}%`;
-  }
-
   const groupBy = $derived(usage.toggles.attribution.groupBy);
   const view = $derived(usage.toggles.attribution.view);
   const isTokenMode = $derived(usage.mode === "token");
@@ -99,15 +93,19 @@
     }));
   });
 
+  // One SVG group is drawn per tile, and branch grouping can produce
+  // thousands of (project, branch) rows whose tiles would be sub-pixel;
+  // cap the treemap to the top slice by cost. The side rail and list view
+  // scroll, so every row stays visible and clickable there.
+  const TREEMAP_MAX_TILES = 40;
+
   const treemapItems = $derived(
-    rows.map((r) => ({
+    rows.slice(0, TREEMAP_MAX_TILES).map((r) => ({
       id: r.id,
       label: r.label,
       value: r.value,
       color: r.color,
-      meta: fmtPct(r.value, rows.reduce(
-        (sum, item) => sum + item.value, 0,
-      )),
+      meta: r.pct > 0 ? `${(r.pct * 100).toFixed(1)}%` : "",
     })),
   );
 
