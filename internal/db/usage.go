@@ -2158,13 +2158,14 @@ func (db *DB) GetDailyUsage(
 		// requested, so a plain totals query still sums one row per
 		// (date, project, agent, model) instead of splitting by branch too.
 		gitBranch := ""
-		if f.Breakdowns {
+		branchAttributed := f.Breakdowns && r.usageSource != "cursor"
+		if branchAttributed {
 			gitBranch = r.gitBranch
 		}
 		key := usageCostAllocationKey{
 			date: date, project: r.project,
 			agent: r.agent, machine: r.machine, model: r.model,
-			gitBranch: gitBranch,
+			gitBranch: gitBranch, branchAttributed: branchAttributed,
 		}
 		b, ok := accum[key]
 		if !ok {
@@ -2439,11 +2440,13 @@ func (db *DB) GetDailyUsage(
 		if err := AddUsageBucket(dm.machines, key.machine, *b); err != nil {
 			return DailyUsageResult{}, err
 		}
-		if err := AddUsageBucket(dm.branches, branchMapKey{
-			project: key.project,
-			branch:  key.gitBranch,
-		}, *b); err != nil {
-			return DailyUsageResult{}, err
+		if key.branchAttributed {
+			if err := AddUsageBucket(dm.branches, branchMapKey{
+				project: key.project,
+				branch:  key.gitBranch,
+			}, *b); err != nil {
+				return DailyUsageResult{}, err
+			}
 		}
 	}
 

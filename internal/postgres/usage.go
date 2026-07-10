@@ -1432,12 +1432,13 @@ func (s *Store) GetDailyUsage(
 	defer rows.Close()
 
 	type accumKey struct {
-		date      string
-		project   string
-		agent     string
-		machine   string
-		model     string
-		gitBranch string
+		date             string
+		project          string
+		agent            string
+		machine          string
+		model            string
+		gitBranch        string
+		branchAttributed bool
 	}
 	type sessionCost struct {
 		estimated     map[accumKey]money.Money
@@ -1506,13 +1507,14 @@ func (s *Store) GetDailyUsage(
 		// requested, so a plain totals query still sums one row per
 		// (date, project, agent, model) instead of splitting by branch too.
 		gitBranch := ""
-		if f.Breakdowns {
+		branchAttributed := f.Breakdowns && r.usageSource != "cursor"
+		if branchAttributed {
 			gitBranch = r.gitBranch
 		}
 		key := accumKey{
 			date: date, project: r.project,
 			agent: r.agent, machine: r.machine, model: r.model,
-			gitBranch: gitBranch,
+			gitBranch: gitBranch, branchAttributed: branchAttributed,
 		}
 		b, ok := accum[key]
 		if !ok {
@@ -1798,11 +1800,13 @@ func (s *Store) GetDailyUsage(
 		if err := db.AddUsageBucket(dm.machines, key.machine, *b); err != nil {
 			return db.DailyUsageResult{}, err
 		}
-		if err := db.AddUsageBucket(dm.branches, branchMapKey{
-			project: key.project,
-			branch:  key.gitBranch,
-		}, *b); err != nil {
-			return db.DailyUsageResult{}, err
+		if key.branchAttributed {
+			if err := db.AddUsageBucket(dm.branches, branchMapKey{
+				project: key.project,
+				branch:  key.gitBranch,
+			}, *b); err != nil {
+				return db.DailyUsageResult{}, err
+			}
 		}
 	}
 

@@ -10,12 +10,13 @@ import (
 // usageCostAllocationKey is the daily usage breakdown granularity used when
 // distributing an authoritative session total.
 type usageCostAllocationKey struct {
-	date      string
-	project   string
-	agent     string
-	machine   string
-	model     string
-	gitBranch string
+	date             string
+	project          string
+	agent            string
+	machine          string
+	model            string
+	gitBranch        string
+	branchAttributed bool
 }
 
 func sortedUsageCostAllocationKeys(
@@ -42,7 +43,10 @@ func sortedUsageCostAllocationKeys(
 		if a.model != b.model {
 			return a.model < b.model
 		}
-		return a.gitBranch < b.gitBranch
+		if a.gitBranch != b.gitBranch {
+			return a.gitBranch < b.gitBranch
+		}
+		return !a.branchAttributed && b.branchAttributed
 	})
 	return keys
 }

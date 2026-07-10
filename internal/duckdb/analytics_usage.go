@@ -3575,23 +3575,24 @@ func duckUsageCTEFromRaw(
 }
 
 type duckUsageAggregateRow struct {
-	date           string
-	sessionID      string
-	project        string
-	agent          string
-	machine        string
-	model          string
-	gitBranch      string
-	priceModel     string
-	source         string
-	messageOrdinal sql.NullInt64
-	displayName    string
-	startedAt      string
-	inputTok       int
-	outputTok      int
-	cacheCr        int
-	cacheRd        int
-	billableInput  int
+	date             string
+	sessionID        string
+	project          string
+	agent            string
+	machine          string
+	model            string
+	gitBranch        string
+	branchAttributed bool
+	priceModel       string
+	source           string
+	messageOrdinal   sql.NullInt64
+	displayName      string
+	startedAt        string
+	inputTok         int
+	outputTok        int
+	cacheCr          int
+	cacheRd          int
+	billableInput    int
 	// Output-rate billable tokens. SQL folds reasoning-only rows into this
 	// value before grouping because reasoning is otherwise a row-level choice.
 	billableOutput        int
@@ -3812,18 +3813,21 @@ func (s *Store) forEachDailyUsageAggregateRow(
 	machineSelect := "'' AS machine"
 	machineOrder := ""
 	branchSelect := "'' AS git_branch"
+	branchAttributedSelect := "FALSE AS branch_attributed"
 	branchOrder := ""
 	if f.Breakdowns {
 		machineSelect = "machine"
 		machineOrder = ", machine ASC"
-		branchSelect = "git_branch"
-		branchOrder = ", git_branch ASC"
+		branchSelect = "CASE WHEN source = 'cursor' THEN '' ELSE git_branch END AS git_branch"
+		branchAttributedSelect = "source != 'cursor' AS branch_attributed"
+		branchOrder = ", git_branch ASC, branch_attributed ASC"
 	}
 	// Keep one result per deduplicated usage row. CostForTokens quantizes each
 	// row to whole microdollars; grouping token counts before that boundary can
 	// turn several unrepresentable sub-microdollar rows into stored cost.
 	query := cte + `
-		SELECT session_id, local_date, project, agent, ` + machineSelect + `, model, ` + branchSelect + `, price_model,
+		SELECT session_id, local_date, project, agent, ` + machineSelect + `, model, ` + branchSelect + `,
+			` + branchAttributedSelect + `, price_model,
 			source, message_ordinal,
 			input_tokens_norm AS input_tokens,
 			output_tokens_norm AS output_tokens,
@@ -3853,7 +3857,8 @@ func (s *Store) forEachDailyUsageAggregateRow(
 		var r duckUsageAggregateRow
 		if err := rows.Scan(
 			&r.sessionID, &r.date, &r.project, &r.agent, &r.machine, &r.model,
-			&r.gitBranch, &r.priceModel, &r.source, &r.messageOrdinal,
+			&r.gitBranch, &r.branchAttributed,
+			&r.priceModel, &r.source, &r.messageOrdinal,
 			&r.inputTok, &r.outputTok, &r.cacheCr, &r.cacheRd,
 			&r.billableInput, &r.billableOutput, &r.billableReason,
 			&r.billableCacheCr, &r.billableCacheRd,
@@ -3881,12 +3886,13 @@ func (s *Store) GetDailyUsage(
 	}
 	rateResolver := export.NewPricingResolver(duckPricingRows(pricing))
 	type usageAccumKey struct {
-		date      string
-		project   string
-		agent     string
-		machine   string
-		model     string
-		gitBranch string
+		date             string
+		project          string
+		agent            string
+		machine          string
+		model            string
+		gitBranch        string
+		branchAttributed bool
 	}
 	accum := map[usageAccumKey]*db.UsageBucket{}
 	type sessionCost struct {
@@ -3903,8 +3909,13 @@ func (s *Store) GetDailyUsage(
 	var totalSavings money.Money
 	err = s.forEachDailyUsageAggregateRow(ctx, f, func(r duckUsageAggregateRow) error {
 		key := usageAccumKey{
-			date: r.date, project: r.project, agent: r.agent,
-			machine: r.machine, model: r.model, gitBranch: r.gitBranch,
+			date:             r.date,
+			project:          r.project,
+			agent:            r.agent,
+			machine:          r.machine,
+			model:            r.model,
+			gitBranch:        r.gitBranch,
+			branchAttributed: r.branchAttributed,
 		}
 		if r.project != "" {
 			projectLabels[r.project] = true
@@ -4067,11 +4078,13 @@ func (s *Store) GetDailyUsage(
 			if err := db.AddUsageBucket(day.machines, key.machine, *b); err != nil {
 				return db.DailyUsageResult{}, err
 			}
-			if err := db.AddUsageBucket(day.branches, branchMapKey{
-				project: key.project,
-				branch:  key.gitBranch,
-			}, *b); err != nil {
-				return db.DailyUsageResult{}, err
+			if key.branchAttributed {
+				if err := db.AddUsageBucket(day.branches, branchMapKey{
+					project: key.project,
+					branch:  key.gitBranch,
+				}, *b); err != nil {
+					return db.DailyUsageResult{}, err
+				}
 			}
 		}
 	}
