@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { m } from "../../i18n/index.js";
   import { squarify } from "../../utils/treemap.js";
   import { formatMoney, moneyFromMicrodollars } from "../../money.js";
 
@@ -16,6 +15,10 @@
     height?: number;
     onSelect: (id: string) => void;
     formatValue?: (value: number) => string;
+    // Localized tooltip/aria copy comes from the caller because it
+    // depends on what selecting a tile does there (hide vs. filter).
+    titleFor: (id: string, label: string) => string;
+    ariaLabelFor: (id: string, label: string) => string;
   }
 
   function formatCost(value: number): string {
@@ -27,6 +30,8 @@
     height = 260,
     onSelect,
     formatValue = formatCost,
+    titleFor,
+    ariaLabelFor,
   }: Props = $props();
 
   let containerEl: HTMLDivElement | undefined = $state();
@@ -116,12 +121,12 @@
       class="tile"
       tabindex={0}
       role="button"
-      aria-label={m.usage_hide_from_chart({ label: tile.label })}
+      aria-label={ariaLabelFor(tile.id, tile.label)}
       onclick={() => onSelect(tile.id)}
       onkeydown={(e) => handleKey(e, tile.id)}
       clip-path="url(#{clipId})"
     >
-      <title>{m.usage_click_to_hide({ label: tile.label })}</title>
+      <title>{titleFor(tile.id, tile.label)}</title>
       <rect
         x={tile.x}
         y={tile.y}
