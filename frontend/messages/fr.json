@@ -879,7 +879,7 @@
   "usage_click_to_hide_hint": "Cliquez pour masquer dans le graphique",
   "usage_click_to_hide": "Cliquez pour masquer {label}",
   "usage_hide_from_chart": "Masquer {label} du graphique",
-  "usage_click_to_filter_hint": "Cliquez pour filtrer le graphique",
+  "usage_click_to_filter_hint": "Cliquez pour ajouter ou supprimer des filtres",
   "usage_click_to_filter": "Cliquez pour filtrer par {label}",
   "usage_click_to_clear_filter": "Cliquez pour effacer le filtre {label}",
   "usage_filter_to_item": "Filtrer par {label}",
