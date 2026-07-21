@@ -775,7 +775,10 @@ class UsageStore {
     try {
       const params = options.params ?? this.baseParams();
       const data = await callGenerated(() =>
-        UsageService.getApiV1UsageSummary(params),
+        UsageService.getApiV1UsageSummary({
+          ...params,
+          branchBreakdowns: true,
+        }),
         signal,
       ) as unknown as UsageSummaryResponse;
       if (this.versions.summary === v) {

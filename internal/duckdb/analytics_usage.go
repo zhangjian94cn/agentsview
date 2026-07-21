@@ -3818,6 +3818,8 @@ func (s *Store) forEachDailyUsageAggregateRow(
 	if f.Breakdowns {
 		machineSelect = "machine"
 		machineOrder = ", machine ASC"
+	}
+	if f.BranchBreakdowns {
 		branchSelect = "CASE WHEN source = 'cursor' THEN '' ELSE git_branch END AS git_branch"
 		branchAttributedSelect = "source != 'cursor' AS branch_attributed"
 		branchOrder = ", git_branch ASC, branch_attributed ASC"
@@ -4078,13 +4080,13 @@ func (s *Store) GetDailyUsage(
 			if err := db.AddUsageBucket(day.machines, key.machine, *b); err != nil {
 				return db.DailyUsageResult{}, err
 			}
-			if key.branchAttributed {
-				if err := db.AddUsageBucket(day.branches, branchMapKey{
-					project: key.project,
-					branch:  key.gitBranch,
-				}, *b); err != nil {
-					return db.DailyUsageResult{}, err
-				}
+		}
+		if f.BranchBreakdowns && key.branchAttributed {
+			if err := db.AddUsageBucket(day.branches, branchMapKey{
+				project: key.project,
+				branch:  key.gitBranch,
+			}, *b); err != nil {
+				return db.DailyUsageResult{}, err
 			}
 		}
 	}
@@ -4151,6 +4153,8 @@ func (s *Store) GetDailyUsage(
 					},
 				)
 			}
+		}
+		if f.BranchBreakdowns {
 			branchBreakdowns := make([]db.BranchBreakdown, 0, len(day.branches))
 			for bk, b := range day.branches {
 				branchBreakdowns = append(branchBreakdowns, db.BranchBreakdown{
