@@ -222,6 +222,7 @@ describe("Breakdowns", () => {
     const report = makeReport();
     report.by_branch = [
       {
+        project_key: "pl1:sha256:alpha",
         project: "alpha",
         branch: "main",
         agent_minutes: 12,
@@ -232,6 +233,7 @@ describe("Breakdowns", () => {
         automated_cost: testMoney(0),
       },
       {
+        project_key: "pl1:sha256:alpha",
         project: "alpha",
         branch: "",
         agent_minutes: 3,

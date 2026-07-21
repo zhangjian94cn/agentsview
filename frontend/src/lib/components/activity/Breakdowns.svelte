@@ -2,7 +2,7 @@
   import { m } from "../../i18n/index.js";
   import type { KeyMinutes, Report } from "../../api/types.js";
   import { formatMoney, moneyFromMicrodollars } from "../../money.js";
-  import { branchFilterToken, branchTokenLabel } from "../../branchFilters.js";
+  import { branchFilterToken, branchLabel } from "../../branchFilters.js";
 
   let { report }: { report: Report } = $props();
 
@@ -44,9 +44,15 @@
   const branchRows = $derived(
     (report.by_branch ?? []).map((b) => ({
       ...b,
-      key: branchFilterToken(b.project, b.branch),
+      key: branchFilterToken(b.project_key || b.project, b.branch),
     })),
   );
+  const branchLabels = $derived(new Map(
+    (report.by_branch ?? []).map((b) => [
+      branchFilterToken(b.project_key || b.project, b.branch),
+      branchLabel(b.project, b.branch, m.shared_no_branch()),
+    ]),
+  ));
   const byBranch = $derived(rankedRows(branchRows));
 
   interface Panel {
@@ -64,7 +70,7 @@
       title: m.activity_branch(),
       rows: byBranch,
       projectRows: false,
-      label: (key) => branchTokenLabel(key, m.shared_no_branch()),
+      label: (key) => branchLabels.get(key) ?? key,
     },
   ]);
 

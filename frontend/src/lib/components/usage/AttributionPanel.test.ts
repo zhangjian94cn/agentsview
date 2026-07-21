@@ -190,6 +190,7 @@ function usageSummary(): UsageSummaryResponse {
     agentTotals: [],
     branchTotals: [
       {
+        project_key: "pl1:sha256:alpha",
         project: "alpha",
         branch: "main",
         inputTokens: 60,
@@ -199,6 +200,7 @@ function usageSummary(): UsageSummaryResponse {
         cost: testMoney(8),
       },
       {
+        project_key: "pl1:sha256:alpha",
         project: "alpha",
         branch: "dev",
         inputTokens: 40,
@@ -436,7 +438,9 @@ describe("AttributionPanel branch mode", () => {
     row?.click();
     await tick();
 
-    expect(spy).toHaveBeenCalledWith(branchFilterToken("alpha", "dev"));
+    expect(spy).toHaveBeenCalledWith(
+      branchFilterToken("pl1:sha256:alpha", "dev"),
+    );
     unmount(component);
   });
 
@@ -462,7 +466,10 @@ describe("AttributionPanel branch mode", () => {
   });
 
   it("describes a selected branch row as clearing its filter", async () => {
-    usage.selectedGitBranch = branchFilterToken("alpha", "dev");
+    usage.selectedGitBranch = branchFilterToken(
+      "pl1:sha256:alpha",
+      "dev",
+    );
     const component = mountPanel();
     await tick();
 
@@ -484,7 +491,10 @@ describe("AttributionPanel branch mode", () => {
       },
     );
     usage.toggles.attribution.view = "treemap";
-    usage.selectedGitBranch = branchFilterToken("alpha", "dev");
+    usage.selectedGitBranch = branchFilterToken(
+      "pl1:sha256:alpha",
+      "dev",
+    );
     const component = mountPanel();
     await tick();
 

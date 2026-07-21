@@ -3,7 +3,7 @@
   import type { DailyUsageEntry } from "../../api/types/usage.js";
   import {
     branchFilterToken,
-    branchTokenLabel,
+    branchLabel,
   } from "../../branchFilters.js";
   import { m } from "../../i18n/index.js";
   import { formatMoney, moneyFromMicrodollars } from "../../money.js";
@@ -48,10 +48,13 @@
         }));
       case "branch":
         return (day.branchBreakdowns ?? []).map((b) => {
-          const token = branchFilterToken(b.project, b.branch);
+          const token = branchFilterToken(
+            b.project_key || b.project,
+            b.branch,
+          );
           return {
             key: token,
-            label: branchTokenLabel(token, noBranchLabel),
+            label: branchLabel(b.project, b.branch, noBranchLabel),
             value: isTokenMode
               ? breakdownTokens(b)
               : b.cost.microdollars,

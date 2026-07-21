@@ -239,6 +239,7 @@ describe("CostTimeSeriesChart", () => {
     for (const day of summary.daily) {
       day.branchBreakdowns = [
         {
+          project_key: "pl1:sha256:agentsview",
           project: "agentsview",
           branch: "main",
           inputTokens: 80,
@@ -248,6 +249,7 @@ describe("CostTimeSeriesChart", () => {
           cost: testMoney(8),
         },
         {
+          project_key: "pl1:sha256:agentsview",
           project: "agentsview",
           branch: "",
           inputTokens: 20,
@@ -401,6 +403,7 @@ describe("CostTimeSeriesChart", () => {
     const summary = usageSummary();
     summary.daily = [dailyEntry(0), dailyEntry(1)];
     summary.daily[0]!.branchBreakdowns = [{
+      project_key: "pl1:sha256:agentsview",
       project: "agentsview",
       branch: "main",
       inputTokens: 60,
@@ -429,6 +432,7 @@ describe("CostTimeSeriesChart", () => {
     const summary = usageSummary();
     summary.daily = [dailyEntry(0)];
     summary.daily[0]!.branchBreakdowns = [{
+      project_key: "pl1:sha256:agentsview",
       project: "agentsview",
       branch: "main",
       inputTokens: 60,

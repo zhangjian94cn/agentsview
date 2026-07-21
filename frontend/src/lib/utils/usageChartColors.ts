@@ -31,7 +31,10 @@ export function usageChartColorMaps(
     agents.add(item.agent);
   }
   for (const item of summary?.branchTotals ?? []) {
-    branches.add(branchFilterToken(item.project, item.branch));
+    branches.add(branchFilterToken(
+      item.project_key || item.project,
+      item.branch,
+    ));
   }
   for (const day of summary?.daily ?? []) {
     for (const item of day.projectBreakdowns ?? []) {
@@ -44,7 +47,10 @@ export function usageChartColorMaps(
       agents.add(item.agent);
     }
     for (const item of day.branchBreakdowns ?? []) {
-      branches.add(branchFilterToken(item.project, item.branch));
+      branches.add(branchFilterToken(
+        item.project_key || item.project,
+        item.branch,
+      ));
     }
   }
 

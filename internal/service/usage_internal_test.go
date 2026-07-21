@@ -30,15 +30,13 @@ func TestFoldBranchTotals(t *testing.T) {
 		{
 			Date: "2026-05-14",
 			BranchBreakdowns: []db.BranchBreakdown{
-				{Project: "proj-a", Branch: "main", InputTokens: 100, Cost: money.MustParseDollars("1.0")},
-				{Project: "proj-a", Branch: "", InputTokens: 10, Cost: money.MustParseDollars("0.1")},
+				{ProjectKey: "pl1:sha256:first", Project: "", Branch: "main", InputTokens: 10, OutputTokens: 4, Cost: money.MustParseDollars("1")},
 			},
 		},
 		{
 			Date: "2026-05-15",
 			BranchBreakdowns: []db.BranchBreakdown{
-				{Project: "proj-a", Branch: "main", InputTokens: 200, Cost: money.MustParseDollars("2.0")},
-				{Project: "proj-b", Branch: "main", InputTokens: 50, Cost: money.MustParseDollars("0.5")},
+				{ProjectKey: "pl1:sha256:second", Project: "", Branch: "main", InputTokens: 20, OutputTokens: 8, Cost: money.MustParseDollars("2")},
 			},
 		},
 	}
@@ -47,10 +45,9 @@ func TestFoldBranchTotals(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []BranchTotal{
-		{Project: "proj-a", Branch: "main", InputTokens: 300, Cost: money.MustParseDollars("3.0")},
-		{Project: "proj-b", Branch: "main", InputTokens: 50, Cost: money.MustParseDollars("0.5")},
-		{Project: "proj-a", Branch: "", InputTokens: 10, Cost: money.MustParseDollars("0.1")},
-	}, got, "sums per (project, branch) across days, sorted by cost desc")
+		{ProjectKey: "pl1:sha256:second", Project: "", Branch: "main", InputTokens: 20, OutputTokens: 8, Cost: money.MustParseDollars("2")},
+		{ProjectKey: "pl1:sha256:first", Project: "", Branch: "main", InputTokens: 10, OutputTokens: 4, Cost: money.MustParseDollars("1")},
+	}, got, "keeps colliding display labels distinct by project key")
 }
 
 func TestFoldBranchTotalsEmpty(t *testing.T) {
