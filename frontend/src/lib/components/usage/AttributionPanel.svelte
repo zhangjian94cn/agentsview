@@ -60,7 +60,7 @@
       }));
     } else if (groupBy === "branch") {
       items = s.branchTotals.map((b) => ({
-        id: branchFilterToken(b.project_key || b.project, b.branch),
+        id: branchFilterToken(b.project_key, b.branch),
         label: branchLabel(b.project, b.branch, noBranchLabel),
         value: isTokenMode
           ? sumSelectedTokens(b, usage.selectedTokenTypes)

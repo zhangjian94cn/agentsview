@@ -2,8 +2,8 @@
   import { usage, type GroupBy } from "../../stores/usage.svelte.js";
   import type { DailyUsageEntry } from "../../api/types/usage.js";
   import {
-    branchFilterToken,
     branchLabel,
+    branchFilterToken,
   } from "../../branchFilters.js";
   import { m } from "../../i18n/index.js";
   import { formatMoney, moneyFromMicrodollars } from "../../money.js";
@@ -48,10 +48,7 @@
         }));
       case "branch":
         return (day.branchBreakdowns ?? []).map((b) => {
-          const token = branchFilterToken(
-            b.project_key || b.project,
-            b.branch,
-          );
+          const token = branchFilterToken(b.project_key, b.branch);
           return {
             key: token,
             label: branchLabel(b.project, b.branch, noBranchLabel),

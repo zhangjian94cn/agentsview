@@ -276,6 +276,32 @@ describe("CostTimeSeriesChart", () => {
     unmount(component);
   });
 
+  it("keeps colliding branch display labels as distinct series", async () => {
+    const summary = usageSummary();
+    summary.daily = [dailyEntry(0)];
+    summary.daily[0]!.branchBreakdowns = [
+      {
+        project_key: "pl1:sha256:first", project: "", branch: "main",
+        inputTokens: 60, outputTokens: 30, cacheCreationTokens: 0,
+        cacheReadTokens: 0, cost: testMoney(6),
+      },
+      {
+        project_key: "pl1:sha256:second", project: "", branch: "main",
+        inputTokens: 40, outputTokens: 20, cacheCreationTokens: 0,
+        cacheReadTokens: 0, cost: testMoney(4),
+      },
+    ];
+    usage.summary = summary;
+    usage.toggles.timeSeries.groupBy = "branch";
+
+    const component = mountChart();
+    await tick();
+
+    expect(document.querySelectorAll("path[opacity='0.7']")).toHaveLength(2);
+    expect(document.body.textContent).not.toContain("pl1:sha256:");
+    unmount(component);
+  });
+
   it("uses distinct active model colors for paths and legend dots", async () => {
     usage.summary = usageSummary();
     usage.toggles.timeSeries.groupBy = "model";
