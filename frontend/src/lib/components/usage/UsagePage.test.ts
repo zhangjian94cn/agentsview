@@ -16,6 +16,32 @@ import type { UsageSummaryResponse } from "../../api/types/usage.js";
 import source from "./UsagePage.svelte?raw";
 import UsagePage from "./UsagePage.svelte";
 
+vi.mock("../../virtual/createVirtualizer.svelte.js", () => ({
+  createVirtualizer: (
+    options: () => {
+      count: number;
+      estimateSize: (index: number) => number;
+      getItemKey?: (index: number) => string | number;
+    },
+  ) => ({
+    get instance() {
+      const opts = options();
+      const size = opts.estimateSize(0);
+      return {
+        getTotalSize: () => opts.count * size,
+        getVirtualItems: () =>
+          Array.from({ length: opts.count }, (_, index) => ({
+            index,
+            key: opts.getItemKey?.(index) ?? index,
+            start: index * size,
+            size,
+            end: (index + 1) * size,
+          })),
+      };
+    },
+  }),
+}));
+
 async function flushEffects() {
   await tick();
   await Promise.resolve();

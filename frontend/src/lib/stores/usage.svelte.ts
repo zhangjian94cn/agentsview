@@ -782,11 +782,8 @@ class UsageStore {
     let status: Extract<PerfEntryStatus, "ok" | "error" | "aborted"> = "ok";
     try {
       const params = options.params ?? this.baseParams();
-      const data = await callGenerated(() =>
-        UsageService.getApiV1UsageSummary({
-          ...params,
-          branchBreakdowns: true,
-        }),
+      const data = await callGenerated(
+        () => UsageService.getApiV1UsageSummary(params),
         signal,
       ) as unknown as UsageSummaryResponse;
       if (this.versions.summary === v) {
