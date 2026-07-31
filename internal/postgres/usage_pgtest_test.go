@@ -1669,6 +1669,13 @@ func TestStoreSessionUsageWithSubagentsParity(t *testing.T) {
 		"the own-session path stays own-session")
 	assert.Equal(t, 700, own.TotalOutputTokens)
 	assert.Zero(t, own.SubagentCount)
+	rowSet, err := store.GetSessionUsageRows(ctx, []string{
+		"pg-sub-parent", "agent-pg-a", "agent-pg-b", "agent-pg-dedup-only",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]struct{}{
+		"pg-sub-parent": {}, "agent-pg-a": {}, "agent-pg-dedup-only": {},
+	}, rowSet.DiscardedContributingSessions)
 
 	got, err := service.SessionUsageWithSubagents(ctx, store, "pg-sub-parent", true)
 	require.NoError(t, err)

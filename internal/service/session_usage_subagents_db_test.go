@@ -193,6 +193,8 @@ func TestSessionUsageWithSubagentsDoesNotRestoreDedupedOnlyChildTokens(
 	assert.Equal(t, 1, got.BreakdownCount)
 	assert.Equal(t, 500, got.TotalOutputTokens,
 		"a child whose only usage row was deduplicated must contribute zero")
+	assert.True(t, got.HasCost,
+		"a contributing deduplicated row still covers the child's token data")
 }
 
 func TestSessionUsageWithSubagentsPreservesOutputWithoutUsageRows(t *testing.T) {
@@ -265,6 +267,58 @@ func TestSessionUsageWithSubagentsMarksRowlessContextIncomplete(t *testing.T) {
 	assert.True(t, got.HasTokenData)
 	assert.False(t, got.HasCost,
 		"priced parent rows do not cover a rowless subagent's context tokens")
+}
+
+func TestSessionUsageWithSubagentsIgnoresZeroRowForContextCoverage(t *testing.T) {
+	tests := []struct {
+		name      string
+		messageID string
+	}{
+		{name: "surviving", messageID: "m-empty"},
+		{name: "discarded duplicate", messageID: "m-priced"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := dbtest.OpenTestDB(t)
+			ctx := context.Background()
+			require.NoError(t, d.UpsertModelPricing([]db.ModelPricing{{
+				ModelPattern:  "test-opus",
+				InputPerMTok:  money.MustParseDollars("2.0"),
+				OutputPerMTok: money.MustParseDollars("10.0"),
+			}}), "UpsertModelPricing")
+
+			parentID := "claude:zero-row-parent"
+			childID := "agent-zero-row-child"
+			parent := parentID
+			seedSubagentSession(t, d, parentID, nil, "", 500)
+			started := subagentUsageDay + "T09:00:00Z"
+			dbtest.SeedSession(t, d, childID, "proj", func(s *db.Session) {
+				s.Agent = "claude"
+				s.StartedAt = &started
+				s.EndedAt = &started
+				s.ParentSessionID = &parent
+				s.RelationshipType = "subagent"
+				s.PeakContextTokens = 2_000
+				s.HasPeakContextTokens = true
+			})
+			dbtest.SeedMessages(t, d,
+				usageMessage(
+					parentID, 0, "10:00:00", "m-priced", 1000, 500),
+				usageMessage(childID, 0, "10:01:00", tt.messageID, 0, 0),
+			)
+
+			got, err := service.SessionUsageWithSubagents(
+				ctx, d, parentID, true)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+
+			assert.Equal(t, 1, got.BreakdownCount,
+				"the zero-token row must not contribute a breakdown entry")
+			assert.Equal(t, 2_000, got.PeakContextTokens)
+			assert.False(t, got.HasCost,
+				"a zero-token row does not cover stored context tokens")
+		})
+	}
 }
 
 func TestSessionUsageWithSubagentsDeductsStreamingSnapshotsOnce(t *testing.T) {

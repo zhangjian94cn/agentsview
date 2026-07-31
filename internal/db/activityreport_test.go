@@ -189,6 +189,8 @@ func TestGetSessionUsageRowsPrefersCompleteClaudeSnapshotWithinSession(
 	assert.Equal(t, 631, rowSet.Rows[0].OutputTokens)
 	assert.Equal(t, map[string]int{"root": 5, "child": 631},
 		rowSet.DeduplicatedOutputTokens)
+	assert.Equal(t, map[string]struct{}{"root": {}, "child": {}},
+		rowSet.DiscardedContributingSessions)
 }
 
 func TestSQLiteActivityReportRowStatusCanonicalizesKimiAliasByTimestamp(t *testing.T) {

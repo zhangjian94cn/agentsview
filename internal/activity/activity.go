@@ -85,9 +85,23 @@ type UsageRow struct {
 // SessionUsageRows is a globally ordered, cross-session-deduplicated usage
 // row set. DeduplicatedOutputTokens records output removed from each session
 // when an earlier transcript already represented the same usage.
+// DiscardedContributingSessions records sessions whose snapshot or duplicate
+// rows carried billable usage before they were removed.
 type SessionUsageRows struct {
-	Rows                     []UsageRow
-	DeduplicatedOutputTokens map[string]int
+	Rows                          []UsageRow
+	DeduplicatedOutputTokens      map[string]int
+	DiscardedContributingSessions map[string]struct{}
+}
+
+// UsageDataContributes reports whether normalized usage data represents spend.
+func UsageDataContributes(
+	hasExplicitCost bool,
+	inputTokens, outputTokens, reasoningTokens int,
+	cacheCreationTokens, cacheReadTokens, webSearchRequests int,
+) bool {
+	return hasExplicitCost || inputTokens != 0 || outputTokens != 0 ||
+		reasoningTokens != 0 || cacheCreationTokens != 0 ||
+		cacheReadTokens != 0 || webSearchRequests != 0
 }
 
 type UsageCostAllocation struct {

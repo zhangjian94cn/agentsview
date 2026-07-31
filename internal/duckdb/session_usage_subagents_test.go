@@ -126,6 +126,16 @@ func TestSessionUsageWithSubagentsMatchesSQLite(t *testing.T) {
 	_, err = syncer.pushEverything(ctx, nil)
 	require.NoError(t, err, "push to DuckDB")
 	duck := NewStoreFromDB(syncer.DB())
+	ids := []string{
+		parentID, childAID, childBID, dedupOnlyChildID,
+	}
+	sqliteRows, err := local.GetSessionUsageRows(ctx, ids)
+	require.NoError(t, err)
+	duckRows, err := duck.GetSessionUsageRows(ctx, ids)
+	require.NoError(t, err)
+	assert.Equal(t, sqliteRows.DiscardedContributingSessions,
+		duckRows.DiscardedContributingSessions,
+		"discarded contributing-row metadata matches SQLite")
 
 	sqliteGot, err := service.SessionUsageWithSubagents(
 		ctx, local, parentID, true)

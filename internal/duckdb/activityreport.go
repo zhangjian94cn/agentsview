@@ -217,6 +217,7 @@ func (s *Store) GetSessionUsageRows(
 		return duckSessionUsageRowLess(rowsAcc[i], rowsAcc[j], sessionOrder)
 	})
 	snapshotRows := make([]activity.UsageRow, len(rowsAcc))
+	rowContributes := make([]bool, len(rowsAcc))
 	for i, o := range rowsAcc {
 		snapshotRows[i] = activity.UsageRow{
 			SessionID:       o.scan.sessionID,
@@ -224,21 +225,32 @@ func (s *Store) GetSessionUsageRows(
 			ClaudeMessageID: o.scan.claudeMessageID,
 			ClaudeRequestID: o.scan.claudeRequestID,
 		}
+		rowContributes[i] = activity.UsageDataContributes(
+			o.scan.cost != nil, o.scan.inputTok, o.scan.outputTok,
+			o.scan.reasoningTok, o.scan.cacheCr, o.scan.cacheRd,
+			o.scan.webSearchRequests)
 	}
 	snapshotMask := activity.ClaudeSnapshotSurvivorMask(snapshotRows)
 	seen := make(map[string]struct{})
 	deduplicatedOutputTokens := make(map[string]int)
+	discardedContributingSessions := make(map[string]struct{})
 	out := make([]activity.UsageRow, 0, len(rowsAcc))
 	for i, o := range rowsAcc {
 		if !snapshotMask[i] {
 			deduplicatedOutputTokens[o.scan.sessionID] +=
 				snapshotRows[i].OutputTokens
+			if rowContributes[i] {
+				discardedContributingSessions[o.scan.sessionID] = struct{}{}
+			}
 			continue
 		}
 		r := o.scan
 		if key, ok := duckSessionUsageDedupKey(r); ok {
 			if _, dup := seen[key]; dup {
 				deduplicatedOutputTokens[r.sessionID] += r.outputTok
+				if rowContributes[i] {
+					discardedContributingSessions[r.sessionID] = struct{}{}
+				}
 				continue
 			}
 			seen[key] = struct{}{}
@@ -273,8 +285,9 @@ func (s *Store) GetSessionUsageRows(
 		})
 	}
 	return &activity.SessionUsageRows{
-		Rows:                     out,
-		DeduplicatedOutputTokens: deduplicatedOutputTokens,
+		Rows:                          out,
+		DeduplicatedOutputTokens:      deduplicatedOutputTokens,
+		DiscardedContributingSessions: discardedContributingSessions,
 	}, nil
 }
 
@@ -728,8 +741,10 @@ func duckActivityReportRowStatus(
 		explicitCost = *r.cost
 		priced = true
 		contributes = true
-	} else if r.inputTok != 0 || r.outputTok != 0 || r.reasoningTok != 0 ||
-		r.cacheCr != 0 || r.cacheRd != 0 || r.webSearchRequests != 0 {
+	} else if activity.UsageDataContributes(
+		false, r.inputTok, r.outputTok, r.reasoningTok,
+		r.cacheCr, r.cacheRd, r.webSearchRequests,
+	) {
 		contributes = true
 		_, lookup := pricing.Resolve(r.model, canonicalModel)
 		priced = lookup.OK

@@ -156,23 +156,33 @@ func (db *DB) GetSessionUsageRows(
 		return sqliteSessionUsageRowLess(rowsAcc[i], rowsAcc[j], sessionOrder)
 	})
 	snapshotRows := make([]activity.UsageRow, len(rowsAcc))
+	rowContributes := make([]bool, len(rowsAcc))
 	for i, o := range rowsAcc {
-		_, outputTok, _, _, _ := sqliteSessionUsageRowTokens(o.scan)
+		inputTok, outputTok, cacheCrTok, cacheRdTok, reasoningTok :=
+			sqliteSessionUsageRowTokens(o.scan)
 		snapshotRows[i] = activity.UsageRow{
 			SessionID:       o.scan.sessionID,
 			OutputTokens:    outputTok,
 			ClaudeMessageID: o.scan.claudeMessageID,
 			ClaudeRequestID: o.scan.claudeRequestID,
 		}
+		rowContributes[i] = activity.UsageDataContributes(
+			o.scan.cost.Valid, inputTok, outputTok, reasoningTok,
+			cacheCrTok, cacheRdTok,
+			usageRowWebSearchRequests(o.scan.usageSource, o.scan.tokenJSON))
 	}
 	snapshotMask := activity.ClaudeSnapshotSurvivorMask(snapshotRows)
 	seen := make(map[usageDedupToken]struct{})
 	deduplicatedOutputTokens := make(map[string]int)
+	discardedContributingSessions := make(map[string]struct{})
 	out := make([]activity.UsageRow, 0, len(rowsAcc))
 	for i, o := range rowsAcc {
 		if !snapshotMask[i] {
 			deduplicatedOutputTokens[o.scan.sessionID] +=
 				snapshotRows[i].OutputTokens
+			if rowContributes[i] {
+				discardedContributingSessions[o.scan.sessionID] = struct{}{}
+			}
 			continue
 		}
 		r := o.scan
@@ -184,6 +194,9 @@ func (db *DB) GetSessionUsageRows(
 		); ok {
 			if _, dup := seen[key]; dup {
 				deduplicatedOutputTokens[r.sessionID] += outputTok
+				if rowContributes[i] {
+					discardedContributingSessions[r.sessionID] = struct{}{}
+				}
 				continue
 			}
 			seen[key] = struct{}{}
@@ -230,8 +243,9 @@ func (db *DB) GetSessionUsageRows(
 		})
 	}
 	return &activity.SessionUsageRows{
-		Rows:                     out,
-		DeduplicatedOutputTokens: deduplicatedOutputTokens,
+		Rows:                          out,
+		DeduplicatedOutputTokens:      deduplicatedOutputTokens,
+		DiscardedContributingSessions: discardedContributingSessions,
 	}, nil
 }
 

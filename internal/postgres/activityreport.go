@@ -148,34 +148,44 @@ func (s *Store) GetSessionUsageRows(
 		return pgSessionUsageRowLess(rowsAcc[i], rowsAcc[j], sessionOrder)
 	})
 	snapshotRows := make([]activity.UsageRow, len(rowsAcc))
+	rowContributes := make([]bool, len(rowsAcc))
 	for i, o := range rowsAcc {
-		_, outputTok, _, _, _ := pgDailyUsageRowTokens(
-			pgDailyUsageScanRow{
-				messageOrdinal:           o.scan.messageOrdinal,
-				usageSource:              o.scan.usageSource,
-				tokenJSON:                o.scan.tokenJSON,
-				inputTokens:              o.scan.inputTokens,
-				outputTokens:             o.scan.outputTokens,
-				cacheCreationInputTokens: o.scan.cacheCreationInputTokens,
-				cacheReadInputTokens:     o.scan.cacheReadInputTokens,
-				reasoningTokens:          o.scan.reasoningTokens,
-			},
-		)
+		inputTok, outputTok, cacheCrTok, cacheRdTok, reasoningTok :=
+			pgDailyUsageRowTokens(
+				pgDailyUsageScanRow{
+					messageOrdinal:           o.scan.messageOrdinal,
+					usageSource:              o.scan.usageSource,
+					tokenJSON:                o.scan.tokenJSON,
+					inputTokens:              o.scan.inputTokens,
+					outputTokens:             o.scan.outputTokens,
+					cacheCreationInputTokens: o.scan.cacheCreationInputTokens,
+					cacheReadInputTokens:     o.scan.cacheReadInputTokens,
+					reasoningTokens:          o.scan.reasoningTokens,
+				},
+			)
 		snapshotRows[i] = activity.UsageRow{
 			SessionID:       o.scan.sessionID,
 			OutputTokens:    outputTok,
 			ClaudeMessageID: o.scan.claudeMessageID,
 			ClaudeRequestID: o.scan.claudeRequestID,
 		}
+		rowContributes[i] = activity.UsageDataContributes(
+			o.scan.cost.Valid, inputTok, outputTok, reasoningTok,
+			cacheCrTok, cacheRdTok,
+			pgUsageRowWebSearchRequests(o.scan.usageSource, o.scan.tokenJSON))
 	}
 	snapshotMask := activity.ClaudeSnapshotSurvivorMask(snapshotRows)
 	seen := make(map[pgUsageDedupToken]struct{})
 	deduplicatedOutputTokens := make(map[string]int)
+	discardedContributingSessions := make(map[string]struct{})
 	out := make([]activity.UsageRow, 0, len(rowsAcc))
 	for i, o := range rowsAcc {
 		if !snapshotMask[i] {
 			deduplicatedOutputTokens[o.scan.sessionID] +=
 				snapshotRows[i].OutputTokens
+			if rowContributes[i] {
+				discardedContributingSessions[o.scan.sessionID] = struct{}{}
+			}
 			continue
 		}
 		r := o.scan
@@ -198,6 +208,9 @@ func (s *Store) GetSessionUsageRows(
 		); ok {
 			if _, dup := seen[key]; dup {
 				deduplicatedOutputTokens[r.sessionID] += outputTok
+				if rowContributes[i] {
+					discardedContributingSessions[r.sessionID] = struct{}{}
+				}
 				continue
 			}
 			seen[key] = struct{}{}
@@ -245,8 +258,9 @@ func (s *Store) GetSessionUsageRows(
 		})
 	}
 	return &activity.SessionUsageRows{
-		Rows:                     out,
-		DeduplicatedOutputTokens: deduplicatedOutputTokens,
+		Rows:                          out,
+		DeduplicatedOutputTokens:      deduplicatedOutputTokens,
+		DiscardedContributingSessions: discardedContributingSessions,
 	}, nil
 }
 

@@ -72,7 +72,8 @@ func SessionUsageWithSubagents(
 	}
 	return combineSubagentUsageFromRows(
 		rootID, root, rootStoredOutputTokens, descendants, rowSet.Rows,
-		rowSet.DeduplicatedOutputTokens, includeBreakdown)
+		rowSet.DeduplicatedOutputTokens,
+		rowSet.DiscardedContributingSessions, includeBreakdown)
 }
 
 // combineSubagentUsageFromRows builds the combined result from one deduped,
@@ -85,6 +86,7 @@ func combineSubagentUsageFromRows(
 	descendants []db.Session,
 	rows []activity.UsageRow,
 	deduplicatedOutputTokens map[string]int,
+	discardedContributingSessions map[string]struct{},
 	includeBreakdown bool,
 ) (*db.SessionUsage, error) {
 	out := newCombinedSessionUsage(root, descendants)
@@ -101,11 +103,11 @@ func combineSubagentUsageFromRows(
 	usageRowsBySession := make(map[string]struct{})
 
 	for i, row := range rows {
-		usageRowsBySession[row.SessionID] = struct{}{}
 		alloc := allocated[i]
 		if !alloc.Contributes {
 			continue
 		}
+		usageRowsBySession[row.SessionID] = struct{}{}
 		contributing = true
 		outputBySession[row.SessionID] += row.OutputTokens
 		models[row.Model] = struct{}{}
@@ -141,7 +143,7 @@ func combineSubagentUsageFromRows(
 	}
 	usageRowsCovered := sessionUsageRowsCoverTokens(
 		rootID, root.HasTokenData, descendants, usageRowsBySession,
-		deduplicatedOutputTokens)
+		discardedContributingSessions)
 	out.HasCost = contributing && allPriced && outputCostCovered &&
 		usageRowsCovered
 	if out.HasCost {
@@ -199,13 +201,13 @@ func sessionUsageRowsCoverTokens(
 	rootHasTokenData bool,
 	descendants []db.Session,
 	usageRowsBySession map[string]struct{},
-	deduplicatedOutputTokens map[string]int,
+	discardedContributingSessions map[string]struct{},
 ) bool {
 	hasRows := func(id string) bool {
 		if _, ok := usageRowsBySession[id]; ok {
 			return true
 		}
-		_, ok := deduplicatedOutputTokens[id]
+		_, ok := discardedContributingSessions[id]
 		return ok
 	}
 	if rootHasTokenData && !hasRows(rootID) {
