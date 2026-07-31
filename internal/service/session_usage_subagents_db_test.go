@@ -226,6 +226,47 @@ func TestSessionUsageWithSubagentsPreservesOutputWithoutUsageRows(t *testing.T) 
 		"priced rows do not cover the rowless subagent's stored output")
 }
 
+func TestSessionUsageWithSubagentsMarksRowlessContextIncomplete(t *testing.T) {
+	d := dbtest.OpenTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, d.UpsertModelPricing([]db.ModelPricing{{
+		ModelPattern:  "test-opus",
+		InputPerMTok:  money.MustParseDollars("2.0"),
+		OutputPerMTok: money.MustParseDollars("10.0"),
+	}}), "UpsertModelPricing")
+
+	parentID := "claude:context-token-parent"
+	childID := "agent-context-token-child"
+	parent := parentID
+	seedSubagentSession(t, d, parentID, nil, "", 500)
+	started := subagentUsageDay + "T09:00:00Z"
+	dbtest.SeedSession(t, d, childID, "proj", func(s *db.Session) {
+		s.Agent = "claude"
+		s.StartedAt = &started
+		s.EndedAt = &started
+		s.ParentSessionID = &parent
+		s.RelationshipType = "subagent"
+		s.PeakContextTokens = 2_000
+		s.HasPeakContextTokens = true
+	})
+	dbtest.SeedMessages(t, d,
+		usageMessage(parentID, 0, "10:00:00", "m-priced", 1000, 500),
+	)
+
+	got, err := service.SessionUsageWithSubagents(ctx, d, parentID, true)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	assert.Equal(t, 1, got.BreakdownCount)
+	assert.Equal(t, 500, got.TotalOutputTokens)
+	assert.Equal(t, 2_000, got.PeakContextTokens,
+		"the rowless subagent's context high-water mark remains visible")
+	assert.True(t, got.HasTokenData)
+	assert.False(t, got.HasCost,
+		"priced parent rows do not cover a rowless subagent's context tokens")
+}
+
 func TestSessionUsageWithSubagentsDeductsStreamingSnapshotsOnce(t *testing.T) {
 	d := dbtest.OpenTestDB(t)
 	ctx := context.Background()

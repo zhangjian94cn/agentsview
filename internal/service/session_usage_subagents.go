@@ -98,8 +98,10 @@ func combineSubagentUsageFromRows(
 	unpriced := make(map[string]struct{})
 	breakdown := make([]db.SessionUsageBreakdownEntry, 0, len(rows))
 	outputBySession := make(map[string]int)
+	usageRowsBySession := make(map[string]struct{})
 
 	for i, row := range rows {
+		usageRowsBySession[row.SessionID] = struct{}{}
 		alloc := allocated[i]
 		if !alloc.Contributes {
 			continue
@@ -137,7 +139,11 @@ func combineSubagentUsageFromRows(
 	if out.TotalOutputTokens > 0 {
 		out.HasTokenData = true
 	}
-	out.HasCost = contributing && allPriced && outputCostCovered
+	usageRowsCovered := sessionUsageRowsCoverTokens(
+		rootID, root.HasTokenData, descendants, usageRowsBySession,
+		deduplicatedOutputTokens)
+	out.HasCost = contributing && allPriced && outputCostCovered &&
+		usageRowsCovered
 	if out.HasCost {
 		out.Cost = cost
 		out.CostSource = export.CombinedCostSource(
@@ -182,6 +188,37 @@ func combinedOutputTokens(
 		addSession(descendant.ID, descendant.TotalOutputTokens)
 	}
 	return total, costCovered
+}
+
+// sessionUsageRowsCoverTokens reports whether every token-bearing included
+// session is represented by at least one surviving or deduplicated usage row.
+// Session-level context data can exist without output tokens, so output-token
+// reconciliation alone cannot establish complete cost coverage.
+func sessionUsageRowsCoverTokens(
+	rootID string,
+	rootHasTokenData bool,
+	descendants []db.Session,
+	usageRowsBySession map[string]struct{},
+	deduplicatedOutputTokens map[string]int,
+) bool {
+	hasRows := func(id string) bool {
+		if _, ok := usageRowsBySession[id]; ok {
+			return true
+		}
+		_, ok := deduplicatedOutputTokens[id]
+		return ok
+	}
+	if rootHasTokenData && !hasRows(rootID) {
+		return false
+	}
+	for _, descendant := range descendants {
+		hasTokenData := descendant.HasTotalOutputTokens ||
+			descendant.HasPeakContextTokens
+		if hasTokenData && !hasRows(descendant.ID) {
+			return false
+		}
+	}
+	return true
 }
 
 func sessionOutputTokensAfterDedup(
