@@ -350,7 +350,13 @@ const projectIdentityRemoteScrubCompletedKey = "project_identity_remote_scrub_v1
 // project identity snapshots that older mapping behavior could persist with
 // the mapped target label before incremental ingestion is allowed to reuse
 // them.)
-const dataVersion = 77
+// (78: Claude web search accounting. The parser now records how many billed
+// server-side web searches an assistant message performed in its stored
+// token_usage blob, taking the count from the linked WebSearch tool result
+// when the message's own server_tool_use counter is zero. Existing Claude
+// rows need re-parsing so historical web searches are charged the
+// per-request fee.)
+const dataVersion = 78
 
 const tokenCoverageRepairStatsKey = "token_coverage_repair_v1"
 

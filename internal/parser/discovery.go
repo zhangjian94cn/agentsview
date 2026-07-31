@@ -501,6 +501,47 @@ func ClaudeProjectSessionFiles(projectsDir string) []DiscoveredFile {
 	return files
 }
 
+// ClaudeSubagentTranscriptPaths returns the subagent transcripts that belong
+// to the Claude session stored at sessionPath, sorted by path. Claude Code
+// writes them to <project>/<session-id>/subagents/, nested arbitrarily deep
+// for workflow tools, so the whole tree is walked the same way
+// ClaudeProjectSessionFiles walks it during discovery. An s3:// session
+// lists its subagents/ prefix instead, returning object URIs. Returns nil
+// for a non-Claude path, a path with no such directory, or an empty path.
+func ClaudeSubagentTranscriptPaths(sessionPath string) []string {
+	if sessionPath == "" || !strings.HasSuffix(sessionPath, ".jsonl") {
+		return nil
+	}
+	if strings.HasPrefix(sessionPath, "s3://") {
+		return claudeS3SubagentTranscriptPaths(sessionPath)
+	}
+	stem := strings.TrimSuffix(filepath.Base(sessionPath), ".jsonl")
+	if stem == "" || strings.HasPrefix(stem, "agent-") {
+		return nil
+	}
+	subagentsDir := filepath.Join(
+		filepath.Dir(sessionPath), stem, "subagents",
+	)
+	var paths []string
+	_ = filepath.WalkDir(
+		subagentsDir,
+		func(path string, entry os.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return nil
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, "agent-") ||
+				!strings.HasSuffix(name, ".jsonl") {
+				return nil
+			}
+			paths = append(paths, path)
+			return nil
+		},
+	)
+	sort.Strings(paths)
+	return paths
+}
+
 // claudeFindSourceFile finds the original JSONL file for a Claude
 // session ID by searching all project directories. It is the
 // provider-owned lookup body used by the Claude provider source set's

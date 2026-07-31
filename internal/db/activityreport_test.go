@@ -133,6 +133,64 @@ func TestGetActivityReport_UsageCostAndTokens(t *testing.T) {
 		provenance.Resolutions[0].Application.BaseRequestCount)
 }
 
+func TestGetSessionUsageRowsPrefersCompleteClaudeSnapshotWithinSession(
+	t *testing.T,
+) {
+	d := testDB(t)
+	ctx := context.Background()
+	require.NoError(t, d.UpsertModelPricing([]ModelPricing{{
+		ModelPattern:  "claude-sonnet-test",
+		OutputPerMTok: money.MustParseDollars("1"),
+	}}), "UpsertModelPricing")
+
+	insertSession(t, d, "root", "proj", func(s *Session) {
+		s.Agent = "claude"
+		s.StartedAt = Ptr("2026-06-16T10:00:00Z")
+	})
+	insertSession(t, d, "child", "proj", func(s *Session) {
+		s.Agent = "claude"
+		s.StartedAt = Ptr("2026-06-16T10:00:02Z")
+		s.ParentSessionID = Ptr("root")
+		s.RelationshipType = "subagent"
+	})
+	insertMessages(t, d,
+		Message{
+			SessionID: "root", Ordinal: 0, Role: "assistant",
+			Timestamp: "2026-06-16T10:00:00Z",
+			Model:     "claude-sonnet-test",
+			TokenUsage: json.RawMessage(
+				`{"input_tokens":2,"output_tokens":5}`),
+			ClaudeMessageID: "msg-stream",
+			ClaudeRequestID: "req-stream",
+		},
+		Message{
+			SessionID: "root", Ordinal: 1, Role: "assistant",
+			Timestamp: "2026-06-16T10:00:01Z",
+			Model:     "claude-sonnet-test",
+			TokenUsage: json.RawMessage(
+				`{"input_tokens":2,"output_tokens":631}`),
+			ClaudeMessageID: "msg-stream",
+			ClaudeRequestID: "req-stream",
+		},
+		Message{
+			SessionID: "child", Ordinal: 0, Role: "assistant",
+			Timestamp: "2026-06-16T10:00:02Z",
+			Model:     "claude-sonnet-test",
+			TokenUsage: json.RawMessage(
+				`{"input_tokens":2,"output_tokens":631}`),
+			ClaudeMessageID: "msg-stream",
+			ClaudeRequestID: "req-stream",
+		},
+	)
+
+	rowSet, err := d.GetSessionUsageRows(ctx, []string{"root", "child"})
+	require.NoError(t, err)
+	require.Len(t, rowSet.Rows, 1)
+	assert.Equal(t, 631, rowSet.Rows[0].OutputTokens)
+	assert.Equal(t, map[string]int{"root": 5, "child": 631},
+		rowSet.DeduplicatedOutputTokens)
+}
+
 func TestSQLiteActivityReportRowStatusCanonicalizesKimiAliasByTimestamp(t *testing.T) {
 	tests := []struct {
 		name         string

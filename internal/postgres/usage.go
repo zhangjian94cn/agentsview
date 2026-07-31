@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tidwall/gjson"
+	"go.kenn.io/agentsview/internal/activity"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/export"
 	"go.kenn.io/agentsview/internal/money"
@@ -824,11 +825,79 @@ func pgDailyUsageRowQuery(pb *paramBuilder, f db.UsageFilter, hasCursorTable boo
 			rowsSQL += "\n\nUNION ALL\n\n" + cursorRowsSQL
 		}
 	}
+	rowsSQL = pgSnapshotRankedDailyUsageRowsSQL(pb, rowsSQL, f)
 	return pgDailyUsageRowSelectFromRowsWithMachine(rowsSQL, f.Breakdowns)
 }
 
 func pgTopSessionsUsageRowQuery(pb *paramBuilder, f db.UsageFilter) string {
-	return pgUsageRowQuery(pb, f)
+	bounds := pgUsageBoundsForFilter(pb, f)
+	rowsSQL := pgDailyUsageRowsSQLForBounds(pb, f, bounds)
+	rowsSQL = pgSnapshotRankedDailyUsageRowsSQL(pb, rowsSQL, f)
+	return pgDailyUsageRowSelectFromRows(rowsSQL)
+}
+
+func pgExactUsageUTCWindow(f db.UsageFilter) (from, to time.Time) {
+	loc := usageLocation(f)
+	if f.From != "" {
+		from, _ = time.ParseInLocation("2006-01-02", f.From, loc)
+	}
+	if f.To != "" {
+		to, _ = time.ParseInLocation("2006-01-02", f.To, loc)
+		if !to.IsZero() {
+			to = to.AddDate(0, 0, 1)
+		}
+	}
+	return from.UTC(), to.UTC()
+}
+
+// pgSnapshotRankedDailyUsageRowsSQL keeps only the greatest output snapshot
+// for each Claude request before rows cross into Go. Rows without complete
+// Claude request identity bypass the window entirely and remain streaming.
+func pgSnapshotRankedDailyUsageRowsSQL(
+	pb *paramBuilder, rowsSQL string, f db.UsageFilter,
+) string {
+	from, to := pgExactUsageUTCWindow(f)
+	where := "TRUE"
+	if !from.IsZero() {
+		where += "\n\t\t\tAND u.ts >= " + pb.add(from) + "::timestamptz"
+	}
+	if !to.IsZero() {
+		where += "\n\t\t\tAND u.ts < " + pb.add(to) + "::timestamptz"
+	}
+	outputTokens := fmt.Sprintf(`CASE
+				WHEN u.usage_source = 'message' THEN LEAST(GREATEST(COALESCE(
+					CAST(substring(u.token_usage FROM
+						'"output_tokens"[[:space:]]*:[[:space:]]*(-?[0-9]+)') AS NUMERIC),
+					0), 0), %[1]d)
+				WHEN u.usage_source = 'session'
+					THEN GREATEST(u.output_tokens, 0)
+				ELSE LEAST(GREATEST(u.output_tokens, 0), %[1]d)
+			END`, db.MaxPlausibleTokens)
+	return fmt.Sprintf(`
+		WITH usage_snapshot_window AS (
+			SELECT u.*, %[1]s AS snapshot_output_tokens
+			FROM (%[2]s) u
+			WHERE %[3]s
+		),
+		usage_snapshot_ranked AS (
+			SELECT usage_snapshot_window.*,
+				ROW_NUMBER() OVER (
+					PARTITION BY session_id,
+						claude_message_id, claude_request_id
+					ORDER BY snapshot_output_tokens DESC, ts ASC,
+						COALESCE(message_ordinal, -1) ASC
+				) AS snapshot_rank
+			FROM usage_snapshot_window
+			WHERE claude_message_id != '' AND claude_request_id != ''
+		)
+		SELECT *
+		FROM usage_snapshot_ranked
+		WHERE snapshot_rank = 1
+		UNION ALL
+		SELECT usage_snapshot_window.*, 1 AS snapshot_rank
+		FROM usage_snapshot_window
+		WHERE claude_message_id = '' OR claude_request_id = ''`,
+		outputTokens, rowsSQL, where)
 }
 
 func scanPGUsageRow(rows *sql.Rows) (pgUsageScanRow, error) {
@@ -904,6 +973,22 @@ func pgTokenJSONCount(usage gjson.Result, key string) int {
 	return db.ClampPlausibleTokens(usage.Get(key).Int())
 }
 
+// pgUsageRowWebSearchRequests returns how many billed Anthropic
+// server-side web searches a usage row reports. It mirrors
+// db.usageRowWebSearchRequests: only per-message rows carry a usage blob,
+// and a negative or absent counter reads as none.
+func pgUsageRowWebSearchRequests(usageSource, tokenJSON string) int {
+	if usageSource != "message" {
+		return 0
+	}
+	requests := gjson.Get(
+		tokenJSON, "server_tool_use.web_search_requests").Int()
+	if requests <= 0 {
+		return 0
+	}
+	return int(requests)
+}
+
 func pgClampedUsageRowTokens(
 	inputTokens, outputTokens, cacheCreationInputTokens,
 	cacheReadInputTokens int,
@@ -971,6 +1056,14 @@ func pgDailyUsageAmounts(
 		cost, err = rates.CostForTokensScoped(
 			requestScoped,
 			inputTok, outputTok, reasoningTok, cacheCrTok, cacheRdTok)
+		if err != nil {
+			return 0, 0, 0, 0, money.Money{}, money.Money{},
+				fmt.Errorf("pricing pg usage row for model %q: %w", r.model, err)
+		}
+		// Anthropic bills server-side web search per request on top of
+		// tokens; see db.sessionRowCost for why a reported cost skips it.
+		cost, err = export.AddWebSearchFee(cost,
+			pgUsageRowWebSearchRequests(r.usageSource, r.tokenJSON))
 		if err != nil {
 			return 0, 0, 0, 0, money.Money{}, money.Money{},
 				fmt.Errorf("pricing pg usage row for model %q: %w", r.model, err)
@@ -1098,6 +1191,7 @@ func pgSessionRowCost(
 			r.inputTokens, r.outputTokens,
 			r.cacheCreationInputTokens, r.cacheReadInputTokens)
 	}
+	webSearches := pgUsageRowWebSearchRequests(r.usageSource, r.tokenJSON)
 
 	pricedModel, lookup := pricing.Resolve(
 		r.model, pgUsageLookupModel(r.model, r.ts))
@@ -1106,17 +1200,26 @@ func pgSessionRowCost(
 		return money.Money{Microdollars: r.cost.Int64}, true, true, nil
 	}
 	if inTok == 0 && outTok == 0 && reasoningTok == 0 &&
-		crTok == 0 && rdTok == 0 {
+		crTok == 0 && rdTok == 0 && webSearches == 0 {
 		return money.Money{}, true, false, nil
 	}
 	if !lookup.OK {
 		pricing.RecordResolvedComputed(r.model, pricedModel, lookup)
-		return money.Money{}, false, true, nil
+		fee, feeErr := export.WebSearchFee(webSearches)
+		if feeErr != nil {
+			return money.Money{}, false, false, feeErr
+		}
+		return fee, false, true, nil
 	}
 	requestScoped := pgUsageRowIsRequestScoped(r.usageSource, r.messageOrdinal)
 	cost, err = lookup.Rates.CostForTokensScoped(
 		requestScoped,
 		inTok, outTok, reasoningTok, crTok, rdTok)
+	if err != nil {
+		return money.Money{}, false, false,
+			fmt.Errorf("pricing pg session usage for model %q: %w", r.model, err)
+	}
+	cost, err = export.AddWebSearchFee(cost, webSearches)
 	if err != nil {
 		return money.Money{}, false, false,
 			fmt.Errorf("pricing pg session usage for model %q: %w", r.model, err)
@@ -1146,6 +1249,7 @@ func pgSessionUsageBreakdownEntry(
 			r.inputTokens, r.outputTokens,
 			r.cacheCreationInputTokens, r.cacheReadInputTokens)
 	}
+	webSearches := pgUsageRowWebSearchRequests(r.usageSource, r.tokenJSON)
 	entry := db.SessionUsageBreakdownEntry{
 		Ordinal:                  ordinal,
 		Source:                   r.usageSource,
@@ -1156,6 +1260,7 @@ func pgSessionUsageBreakdownEntry(
 		OutputTokens:             outTok,
 		CacheCreationInputTokens: crTok,
 		CacheReadInputTokens:     rdTok,
+		WebSearchRequests:        webSearches,
 		Cost:                     cost,
 		HasCost:                  priced,
 	}
@@ -1167,16 +1272,8 @@ func pgSessionUsageBreakdownEntry(
 }
 
 func pgSessionUsageBreakdownLabel(r pgUsageScanRow) string {
-	if r.messageOrdinal.Valid {
-		if r.usageSource == "message" {
-			return fmt.Sprintf("Prompt %d", r.messageOrdinal.Int64+1)
-		}
-		return fmt.Sprintf("Step %d", r.messageOrdinal.Int64+1)
-	}
-	if r.usageSource != "" {
-		return r.usageSource
-	}
-	return "usage"
+	return db.SessionUsageBreakdownLabel(
+		pgNullInt64Pointer(r.messageOrdinal), r.usageSource)
 }
 
 func usageDate(ts sql.NullTime, loc *time.Location) string {
@@ -1288,13 +1385,44 @@ func (s *Store) GetSessionUsage(
 	breakdown := make([]db.SessionUsageBreakdownEntry, 0)
 	breakdownCount := 0
 
-	seen := make(map[pgUsageDedupToken]struct{})
-
+	var usageRows []pgUsageScanRow
 	for rows.Next() {
 		r, scanErr := scanPGUsageRow(rows)
 		if scanErr != nil {
 			return nil,
 				fmt.Errorf("scanning pg session usage row: %w", scanErr)
+		}
+		usageRows = append(usageRows, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating pg session usage rows: %w", err)
+	}
+	snapshotRows := make([]activity.UsageRow, len(usageRows))
+	for i, r := range usageRows {
+		var outputTokens int
+		if r.usageSource == "message" {
+			outputTokens = pgTokenJSONCount(
+				gjson.Parse(r.tokenJSON), "output_tokens")
+		} else {
+			_, outputTokens, _, _ = pgUsageEventRowTokens(
+				r.usageSource,
+				r.inputTokens, r.outputTokens,
+				r.cacheCreationInputTokens, r.cacheReadInputTokens)
+		}
+		snapshotRows[i] = activity.UsageRow{
+			SessionID:       r.sessionID,
+			OutputTokens:    outputTokens,
+			ClaudeMessageID: r.claudeMessageID,
+			ClaudeRequestID: r.claudeRequestID,
+		}
+	}
+	snapshotMask := activity.ClaudeSnapshotSurvivorMask(snapshotRows)
+	deduplicatedOutputTokens := 0
+	seen := make(map[pgUsageDedupToken]struct{})
+	for i, r := range usageRows {
+		if !snapshotMask[i] {
+			deduplicatedOutputTokens += snapshotRows[i].OutputTokens
+			continue
 		}
 		if key, ok := pgUsageDedupTokenForRow(
 			r.usageSource, r.agent, r.claudeMessageID,
@@ -1344,9 +1472,6 @@ func (s *Store) GetSessionUsage(
 				r, breakdownCount, c, priced))
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterating pg session usage rows: %w", err)
-	}
 	if authoritativeCost != nil && len(breakdown) > 0 {
 		weights := make([]money.Money, len(breakdown))
 		for i := range breakdown {
@@ -1363,7 +1488,7 @@ func (s *Store) GetSessionUsage(
 		SessionID:         sess.ID,
 		Agent:             sess.Agent,
 		Project:           sess.Project,
-		TotalOutputTokens: sess.TotalOutputTokens,
+		TotalOutputTokens: max(sess.TotalOutputTokens-deduplicatedOutputTokens, 0),
 		PeakContextTokens: sess.PeakContextTokens,
 		HasTokenData: sess.HasTotalOutputTokens ||
 			sess.HasPeakContextTokens,
@@ -1382,6 +1507,7 @@ func (s *Store) GetSessionUsage(
 		}
 		out.AICredits = db.AICreditsFromCost(sess.Agent, out.Cost)
 	}
+	out.CostUSD = db.CostUSDFromCost(out.HasCost, out.Cost)
 	if len(unpricedSet) > 0 {
 		out.UnpricedModels = sortedStringSetKeys(unpricedSet)
 	}
@@ -1465,7 +1591,6 @@ func (s *Store) GetDailyUsage(
 		if f.To != "" && date > f.To {
 			continue
 		}
-
 		if key, ok := pgUsageDedupTokenForRow(
 			r.usageSource, r.agent, r.claudeMessageID,
 			r.claudeRequestID, r.sourceUUID, r.usageDedupKey,
@@ -1534,7 +1659,6 @@ func (s *Store) GetDailyUsage(
 		return db.DailyUsageResult{},
 			fmt.Errorf("iterating daily usage rows: %w", err)
 	}
-
 	sessionIDs := make([]string, 0, len(sessionCosts))
 	for sessionID := range sessionCosts {
 		sessionIDs = append(sessionIDs, sessionID)
@@ -2038,7 +2162,6 @@ func (s *Store) GetTopSessionsByCost(
 		if f.To != "" && date > f.To {
 			continue
 		}
-
 		if key, ok := pgUsageDedupTokenForRow(
 			r.usageSource, r.agent, r.claudeMessageID,
 			r.claudeRequestID, r.sourceUUID, r.usageDedupKey,
@@ -2080,7 +2203,6 @@ func (s *Store) GetTopSessionsByCost(
 		return nil,
 			fmt.Errorf("iterating top sessions rows: %w", err)
 	}
-
 	result := make([]db.TopSessionEntry, 0, len(order))
 	for _, id := range order {
 		sa := accum[id]

@@ -411,8 +411,9 @@ func TestUsageRowQueryPushesDateBoundsIntoUnion(t *testing.T) {
 
 func TestTopSessionsUsageRowQueryUsesNarrowScan(t *testing.T) {
 	query, args := topSessionsUsageRowQuery(UsageFilter{
-		From: "2024-06-01",
-		To:   "2024-06-30",
+		From:     "2024-06-01",
+		To:       "2024-06-30",
+		Timezone: "America/New_York",
 	})
 
 	normalized := strings.ToLower(query)
@@ -437,7 +438,9 @@ func TestTopSessionsUsageRowQueryUsesNarrowScan(t *testing.T) {
 		"ue.occurred_at is null\n\tand s.started_at >= ?")
 	assert.Contains(t, normalized, "m.timestamp <= ?")
 	assert.Contains(t, normalized, "ue.occurred_at <= ?")
-	require.Len(t, args, 8)
+	assert.Contains(t, normalized, "julianday(u.ts) >= julianday(?)")
+	assert.Contains(t, normalized, "julianday(u.ts) < julianday(?)")
+	require.Len(t, args, 10)
 	assert.Equal(t, "2024-05-31T10:00:00Z", args[0])
 	assert.Equal(t, "2024-07-01T13:59:59Z", args[1])
 	assert.Equal(t, "2024-05-31T10:00:00Z", args[2])
@@ -446,6 +449,8 @@ func TestTopSessionsUsageRowQueryUsesNarrowScan(t *testing.T) {
 	assert.Equal(t, "2024-07-01T13:59:59Z", args[5])
 	assert.Equal(t, "2024-05-31T10:00:00Z", args[6])
 	assert.Equal(t, "2024-07-01T13:59:59Z", args[7])
+	assert.Equal(t, "2024-06-01T04:00:00Z", args[8])
+	assert.Equal(t, "2024-07-01T04:00:00Z", args[9])
 }
 
 func TestUsageEventsReplaceAndList(t *testing.T) {
@@ -1525,6 +1530,52 @@ func TestGetDailyUsage_DedupesByClaudeMessageAndRequestID(t *testing.T) {
 	assert.Equal(t, 580, day.OutputTokens, "output")
 	assert.Equal(t, 1200, day.CacheCreationTokens, "cache_cr")
 	assert.Equal(t, 55000, day.CacheReadTokens, "cache_rd")
+}
+
+func TestUsageAggregatesPreferCompleteClaudeSnapshot(t *testing.T) {
+	d := testDB(t)
+	ctx := context.Background()
+	seedOpusPricing(t, d)
+	insertSession(t, d, "claude:daily-streamed", "proj", func(s *Session) {
+		s.Agent = "claude-code"
+		s.StartedAt = new("2026-05-20T10:00:00Z")
+	})
+	insertMessages(t, d,
+		Message{
+			SessionID: "claude:daily-streamed", Ordinal: 0, Role: "assistant",
+			Timestamp: "2026-05-20T10:30:00Z", Model: "claude-opus-4-6",
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+			TokenUsage: json.RawMessage(`{"input_tokens":1000,"output_tokens":5}`),
+		},
+		Message{
+			SessionID: "claude:daily-streamed", Ordinal: 1, Role: "assistant",
+			Timestamp: "2026-05-20T10:31:00Z", Model: "claude-opus-4-6",
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+			TokenUsage: json.RawMessage(`{"input_tokens":1000,"output_tokens":631}`),
+		},
+		Message{
+			SessionID: "claude:daily-streamed", Ordinal: 2, Role: "assistant",
+			Timestamp: "2026-05-21T00:00:00Z", Model: "claude-opus-4-6",
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+			TokenUsage: json.RawMessage(`{"input_tokens":1000,"output_tokens":999}`),
+		},
+	)
+
+	result, err := d.GetDailyUsage(ctx, UsageFilter{
+		From: "2026-05-20", To: "2026-05-20", Timezone: "UTC",
+	})
+	requireNoError(t, err, "GetDailyUsage")
+	require.Len(t, result.Daily, 1)
+	assert.Equal(t, 1000, result.Totals.InputTokens)
+	assert.Equal(t, 631, result.Totals.OutputTokens)
+
+	top, err := d.GetTopSessionsByCost(ctx, UsageFilter{
+		From: "2026-05-20", To: "2026-05-20", Timezone: "UTC",
+	}, 10)
+	requireNoError(t, err, "GetTopSessionsByCost")
+	require.Len(t, top, 1)
+	assert.Equal(t, 1000, top[0].InputTokens)
+	assert.Equal(t, 631, top[0].OutputTokens)
 }
 
 func TestGetDailyUsage_DedupKeyVariants(t *testing.T) {
@@ -3637,6 +3688,10 @@ func TestGetSessionUsage_PricedModel(t *testing.T) {
 	require.NotNil(t, u, "usage is nil")
 	require.True(t, u.HasCost, "HasCost = false, want true")
 	assert.Equal(t, money.MustParseDollars("0.0175"), u.Cost, "Cost")
+	// cost_usd is a deprecated compatibility alias for
+	// cost.microdollars/1e6 (see db.CostUSDFromCost).
+	require.NotNil(t, u.CostUSD, "CostUSD must be present when HasCost")
+	assert.InDelta(t, 0.0175, *u.CostUSD, 1e-9, "CostUSD")
 	assert.Equal(t, 500, u.TotalOutputTokens,
 		"TotalOutputTokens want 500")
 	assert.Equal(t, 1200, u.PeakContextTokens,
@@ -3838,6 +3893,41 @@ func TestGetSessionUsage_DedupesDuplicateClaudeRows(t *testing.T) {
 	assert.Equal(t, 0, *u.Breakdown[0].MessageOrdinal, "MessageOrdinal")
 }
 
+func TestGetSessionUsage_PrefersCompleteClaudeSnapshot(t *testing.T) {
+	d := testDB(t)
+	ctx := context.Background()
+	seedOpusPricing(t, d)
+	insertSession(t, d, "claude:streamed", "proj", func(s *Session) {
+		s.Agent = "claude-code"
+		s.StartedAt = new("2026-05-20T10:00:00Z")
+		s.TotalOutputTokens = 636
+		s.HasTotalOutputTokens = true
+	})
+	insertMessages(t, d,
+		Message{
+			SessionID: "claude:streamed", Ordinal: 0, Role: "assistant",
+			Timestamp: "2026-05-20T10:30:00Z", Model: "claude-opus-4-6",
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+			TokenUsage: json.RawMessage(`{"input_tokens":1000,"output_tokens":5}`),
+		},
+		Message{
+			SessionID: "claude:streamed", Ordinal: 1, Role: "assistant",
+			Timestamp: "2026-05-20T10:31:00Z", Model: "claude-opus-4-6",
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+			TokenUsage: json.RawMessage(`{"input_tokens":1000,"output_tokens":631}`),
+		},
+	)
+
+	u, err := d.GetSessionUsage(ctx, "claude:streamed", true)
+	requireNoError(t, err, "GetSessionUsage")
+	assert.Equal(t, 631, u.TotalOutputTokens)
+	assert.Equal(t, money.MustParseDollars("0.020775"), u.Cost)
+	require.Len(t, u.Breakdown, 1)
+	assert.Equal(t, 631, u.Breakdown[0].OutputTokens)
+	require.NotNil(t, u.Breakdown[0].MessageOrdinal)
+	assert.Equal(t, 1, *u.Breakdown[0].MessageOrdinal)
+}
+
 func TestGetSessionUsage_DedupesBySourceUUIDWhenClaudePairIncomplete(t *testing.T) {
 	d := testDB(t)
 	ctx := context.Background()
@@ -3887,6 +3977,8 @@ func TestGetSessionUsage_NoTokenRowsKeepsMetadata(t *testing.T) {
 		"PeakContextTokens want 3000")
 	assert.True(t, u.HasTokenData, "HasTokenData = false, want true")
 	assert.False(t, u.HasCost, "HasCost = true, want false (no cost rows)")
+	assert.Nil(t, u.CostUSD,
+		"CostUSD must be omitted when HasCost is false")
 	assert.NotNil(t, u.Models, "Models = nil, want non-nil empty slice")
 	assert.Empty(t, u.Breakdown, "Breakdown")
 }
@@ -4181,6 +4273,57 @@ func TestAICreditsFromCost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.InDelta(t, tc.want,
 				AICreditsFromCost(tc.agent, tc.cost), 1e-9)
+		})
+	}
+}
+
+// TestCostUSDFromCost pins the deprecated cost_usd compatibility
+// conversion (see SessionUsage.CostUSD): present and equal to
+// microdollars/1e6 exactly when hasCost is true, nil otherwise. Every
+// backend (SQLite, PostgreSQL, DuckDB) and the subagent combiner call
+// this single function, so this is the one place the arithmetic is
+// pinned.
+func TestCostUSDFromCost(t *testing.T) {
+	cases := []struct {
+		name    string
+		hasCost bool
+		cost    money.Money
+		want    *float64
+	}{
+		{
+			name:    "priced cost converts to dollars",
+			hasCost: true,
+			cost:    money.MustParseDollars("2.41"),
+			want:    Ptr(2.41),
+		},
+		{
+			name:    "zero cost with has_cost true still reports 0",
+			hasCost: true,
+			cost:    money.Money{},
+			want:    Ptr(0.0),
+		},
+		{
+			name:    "no cost omits the field",
+			hasCost: false,
+			cost:    money.MustParseDollars("2.41"),
+			want:    nil,
+		},
+		{
+			name:    "sub-cent cost preserves fractional dollars",
+			hasCost: true,
+			cost:    money.Money{Microdollars: 1},
+			want:    Ptr(0.000001),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CostUSDFromCost(tc.hasCost, tc.cost)
+			if tc.want == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.InDelta(t, *tc.want, *got, 1e-12)
 		})
 	}
 }

@@ -196,6 +196,43 @@ func TestDuckGetActivityReportUsageCostAndTokens(t *testing.T) {
 	assert.Equal(t, money.MustParseDollars("0.0105"), r.Totals.Cost)
 }
 
+func TestDuckGetActivityReportPrefersCompleteClaudeSnapshot(t *testing.T) {
+	ctx := context.Background()
+	sess := syncSession(
+		"streamed", "proj1", "first", "2026-06-14T10:30:00.000Z", 2)
+	sess.Agent = "claude"
+	partial := syncMessage(
+		"streamed", 0, "assistant", "partial", "2026-06-14T10:30:00.000Z")
+	partial.Model = "claude-sonnet-4-20250514"
+	partial.ClaudeMessageID = "msg-stream"
+	partial.ClaudeRequestID = "req-stream"
+	partial.TokenUsage = json.RawMessage(`{"input_tokens":1000,"output_tokens":5}`)
+	partial.OutputTokens = 5
+	complete := syncMessage(
+		"streamed", 1, "assistant", "complete", "2026-06-14T10:31:00.000Z")
+	complete.Model = "claude-sonnet-4-20250514"
+	complete.ClaudeMessageID = "msg-stream"
+	complete.ClaudeRequestID = "req-stream"
+	complete.TokenUsage = json.RawMessage(`{"input_tokens":1000,"output_tokens":631}`)
+	complete.OutputTokens = 631
+	store := activityReportStore(t, []db.SessionBatchWrite{{
+		Session:         sess,
+		Messages:        []db.Message{partial, complete},
+		DataVersion:     1,
+		ReplaceMessages: true,
+	}}, []db.ModelPricing{{
+		ModelPattern:  "claude-sonnet-4-20250514",
+		InputPerMTok:  money.MustParseDollars("3.0"),
+		OutputPerMTok: money.MustParseDollars("15.0"),
+	}})
+
+	r, err := store.GetActivityReport(
+		ctx, db.AnalyticsFilter{Timezone: "UTC"},
+		duckDayQuery(t, "2026-06-14", "UTC"))
+	require.NoError(t, err)
+	assert.Equal(t, 631, r.Totals.OutputTokens)
+}
+
 func TestDuckActivityReportRowStatusCanonicalizesKimiAliasByTimestamp(t *testing.T) {
 	tests := []struct {
 		name         string

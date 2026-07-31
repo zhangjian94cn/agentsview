@@ -46,6 +46,40 @@ func TestApplyUsage_DedupAndDayFilter(t *testing.T) {
 	assert.Equal(t, money.MustParseDollars("1.0"), r.Buckets[120].Cost)
 }
 
+func TestApplyUsage_PrefersCompleteClaudeSnapshotWithinSession(t *testing.T) {
+	p := baseParams(t, "2026-06-16", "UTC")
+	usage := []UsageRow{
+		{
+			SessionID: "root", Model: "m1",
+			Timestamp:    "2026-06-16T10:00:00Z",
+			OutputTokens: 5, Cost: money.MustParseDollars("0.05"),
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+		},
+		{
+			SessionID: "root", Model: "m1",
+			Timestamp:    "2026-06-16T10:00:01Z",
+			OutputTokens: 631, Cost: money.MustParseDollars("6.31"),
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+		},
+		{
+			SessionID: "child", Model: "m1",
+			Timestamp:    "2026-06-16T10:00:02Z",
+			OutputTokens: 631, Cost: money.MustParseDollars("6.31"),
+			ClaudeMessageID: "msg-stream", ClaudeRequestID: "req-stream",
+		},
+	}
+	start := mustStart(t, "2026-06-16T00:00:00Z")
+	end := mustStart(t, "2026-06-17T00:00:00Z")
+	windows, err := BuildBuckets(start, end, p.Bucket, p.Loc)
+	require.NoError(t, err)
+	r := Report{Buckets: make([]Bucket, len(windows))}
+
+	applyUsage(&r, p, windows, start, end, usage, nil)
+
+	assert.Equal(t, 631, r.Totals.OutputTokens)
+	assert.Equal(t, money.MustParseDollars("6.31"), r.Totals.Cost)
+}
+
 func TestApplyUsage_DedupBySourceUUIDFallback(t *testing.T) {
 	p := baseParams(t, "2026-06-16", "UTC")
 	usage := []UsageRow{

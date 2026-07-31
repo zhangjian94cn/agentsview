@@ -66,16 +66,28 @@ type UsageRow struct {
 	OutputTokens        int
 	CacheCreationTokens int
 	CacheReadTokens     int
-	Cost                money.Money
-	CostSource          export.CostSource
-	SessionCost         *money.Money
-	Priced              bool
-	Contributes         bool
-	Agent               string
-	ClaudeMessageID     string
-	ClaudeRequestID     string
-	SourceUUID          string
-	UsageDedupKey       string
+	// WebSearchRequests is how many billed Anthropic server-side web
+	// searches the row's stored usage reports; it prices at a flat
+	// per-request fee on top of tokens.
+	WebSearchRequests int
+	Cost              money.Money
+	CostSource        export.CostSource
+	SessionCost       *money.Money
+	Priced            bool
+	Contributes       bool
+	Agent             string
+	ClaudeMessageID   string
+	ClaudeRequestID   string
+	SourceUUID        string
+	UsageDedupKey     string
+}
+
+// SessionUsageRows is a globally ordered, cross-session-deduplicated usage
+// row set. DeduplicatedOutputTokens records output removed from each session
+// when an earlier transcript already represented the same usage.
+type SessionUsageRows struct {
+	Rows                     []UsageRow
+	DeduplicatedOutputTokens map[string]int
 }
 
 type UsageCostAllocation struct {
@@ -665,6 +677,12 @@ type usageDedupToken struct {
 	value string
 }
 
+type claudeUsageSnapshotToken struct {
+	sessionID string
+	messageID string
+	requestID string
+}
+
 func usageDedupTokenForRow(u UsageRow) (usageDedupToken, bool) {
 	if u.ClaudeMessageID != "" && u.ClaudeRequestID != "" {
 		return usageDedupToken{
@@ -687,22 +705,69 @@ func usageDedupTokenForRow(u UsageRow) (usageDedupToken, bool) {
 	return usageDedupToken{}, false
 }
 
+// ClaudeSnapshotSurvivorMask returns a same-length mask that keeps the most
+// complete output-token snapshot for each Claude request within one session.
+// Claude Code can persist several assistant rows with the same message and
+// request IDs while a tool turn streams; the final row carries the full output
+// count. Equal snapshots retain their first occurrence.
+func ClaudeSnapshotSurvivorMask(usage []UsageRow) []bool {
+	return claudeSnapshotSurvivorMask(usage, nil)
+}
+
+func claudeSnapshotSurvivorMask(
+	usage []UsageRow, eligible []bool,
+) []bool {
+	out := make([]bool, len(usage))
+	best := make(map[claudeUsageSnapshotToken]int)
+	for i, u := range usage {
+		if eligible != nil && !eligible[i] {
+			continue
+		}
+		if u.ClaudeMessageID == "" || u.ClaudeRequestID == "" {
+			out[i] = true
+			continue
+		}
+		key := claudeUsageSnapshotToken{
+			sessionID: u.SessionID,
+			messageID: u.ClaudeMessageID,
+			requestID: u.ClaudeRequestID,
+		}
+		previous, ok := best[key]
+		if !ok || u.OutputTokens > usage[previous].OutputTokens {
+			best[key] = i
+		}
+	}
+	for _, i := range best {
+		out[i] = true
+	}
+	return out
+}
+
 // UsageSurvivorMask returns a same-length mask for rows that survive the
-// report's range, effective-end, and first-seen dedup filters.
+// report's range, effective-end, complete-snapshot, and cross-session dedup
+// filters.
 func UsageSurvivorMask(start, end, effEnd time.Time, usage []UsageRow) []bool {
 	return usageSurvivorMask(start, end, effEnd, usage)
 }
 
 func usageSurvivorMask(start, end, effEnd time.Time, usage []UsageRow) []bool {
-	seen := map[usageDedupToken]struct{}{}
-	out := make([]bool, len(usage))
+	eligible := make([]bool, len(usage))
 	for i, u := range usage {
 		t, ok := parseTS(u.Timestamp)
 		if !ok || t.Before(start) || !t.Before(end) {
-			continue // out-of-range rows never claim a key
+			continue
 		}
 		if !t.Before(effEnd) {
-			continue // partial range: rows at/after as_of never claim a key
+			continue
+		}
+		eligible[i] = true
+	}
+	snapshots := claudeSnapshotSurvivorMask(usage, eligible)
+	out := make([]bool, len(usage))
+	seen := map[usageDedupToken]struct{}{}
+	for i, u := range usage {
+		if !snapshots[i] {
+			continue
 		}
 		if k, ok := usageDedupTokenForRow(u); ok {
 			if _, dup := seen[k]; dup {
@@ -715,13 +780,14 @@ func usageSurvivorMask(start, end, effEnd time.Time, usage []UsageRow) []bool {
 	return out
 }
 
-// dedupUsage filters usage rows to the range and applies the two-tier,
-// first-seen-wins dedup that mirrors GetDailyUsage. Rows arrive pre-sorted by
-// (ts, session_id, COALESCE(message_ordinal,-1)). The half-open instant filter
-// drops rows before start or at/after end; on a partial range effEnd is the
-// as-of clip, so rows at or after effEnd are dropped before they can claim a
-// dedup key, matching the activity/bucket clipping Aggregate applies. For a
-// full range effEnd == end, so nothing extra is excluded.
+// dedupUsage filters usage rows to the range, keeps the fullest same-session
+// Claude snapshot, then applies the cross-session first-seen dedup that
+// mirrors the usage stores. Rows arrive pre-sorted by (ts, session_id,
+// COALESCE(message_ordinal,-1)). The half-open instant filter drops rows before
+// start or at/after end; on a partial range effEnd is the as-of clip, so rows
+// at or after effEnd are dropped before they can claim a dedup key, matching
+// the activity/bucket clipping Aggregate applies. For a full range
+// effEnd == end, so nothing extra is excluded.
 func dedupUsage(start, end, effEnd time.Time, usage []UsageRow) []UsageRow {
 	out := make([]UsageRow, 0, len(usage))
 	mask := usageSurvivorMask(start, end, effEnd, usage)

@@ -101,7 +101,7 @@ type duckSessionUsageOrderedRow struct {
 
 func (s *Store) GetSessionUsageRows(
 	ctx context.Context, ids []string,
-) ([]activity.UsageRow, error) {
+) (*activity.SessionUsageRows, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -168,13 +168,16 @@ func (s *Store) GetSessionUsageRows(
 	queryArgs := make([]any, 0, len(args)*2)
 	queryArgs = append(queryArgs, args...)
 	queryArgs = append(queryArgs, args...)
-	cte, queryArgs := duckUsageCTEFromRaw(db.UsageFilter{}, rawSQL, queryArgs)
+	// Read every normalized row here. The session-aware ordering below applies
+	// complete-snapshot selection before its own cross-session dedup pass.
+	cte, queryArgs := duckUsageCTEFromRaw(
+		db.UsageFilter{}, rawSQL, queryArgs, false)
 	query := cte + `
 		SELECT session_id, message_ordinal, ts, source, model,
 			agent, claude_message_id, claude_request_id, source_uuid,
 			usage_dedup_key, input_tokens_norm, output_tokens_norm,
 			cache_create_norm, cache_read_norm, reasoning_tokens_norm,
-			cost_microdollars, cost_source
+			web_search_requests_norm, cost_microdollars, cost_source
 		FROM usage_normalized`
 	rows, err := s.queryContext(ctx, query, queryArgs...)
 	if err != nil {
@@ -190,7 +193,7 @@ func (s *Store) GetSessionUsageRows(
 			&r.agent, &r.claudeMessageID, &r.claudeRequestID, &r.sourceUUID,
 			&r.usageDedupKey,
 			&r.inputTok, &r.outputTok, &r.cacheCr, &r.cacheRd,
-			&r.reasoningTok, &r.cost, &r.costSource,
+			&r.reasoningTok, &r.webSearchRequests, &r.cost, &r.costSource,
 		); err != nil {
 			return nil, fmt.Errorf("scanning duckdb session usage rows: %w", err)
 		}
@@ -213,12 +216,29 @@ func (s *Store) GetSessionUsageRows(
 	sort.SliceStable(rowsAcc, func(i, j int) bool {
 		return duckSessionUsageRowLess(rowsAcc[i], rowsAcc[j], sessionOrder)
 	})
+	snapshotRows := make([]activity.UsageRow, len(rowsAcc))
+	for i, o := range rowsAcc {
+		snapshotRows[i] = activity.UsageRow{
+			SessionID:       o.scan.sessionID,
+			OutputTokens:    o.scan.outputTok,
+			ClaudeMessageID: o.scan.claudeMessageID,
+			ClaudeRequestID: o.scan.claudeRequestID,
+		}
+	}
+	snapshotMask := activity.ClaudeSnapshotSurvivorMask(snapshotRows)
 	seen := make(map[string]struct{})
+	deduplicatedOutputTokens := make(map[string]int)
 	out := make([]activity.UsageRow, 0, len(rowsAcc))
-	for _, o := range rowsAcc {
+	for i, o := range rowsAcc {
+		if !snapshotMask[i] {
+			deduplicatedOutputTokens[o.scan.sessionID] +=
+				snapshotRows[i].OutputTokens
+			continue
+		}
 		r := o.scan
 		if key, ok := duckSessionUsageDedupKey(r); ok {
 			if _, dup := seen[key]; dup {
+				deduplicatedOutputTokens[r.sessionID] += r.outputTok
 				continue
 			}
 			seen[key] = struct{}{}
@@ -243,9 +263,29 @@ func (s *Store) GetSessionUsageRows(
 			ClaudeRequestID: r.claudeRequestID,
 			SourceUUID:      r.sourceUUID,
 			UsageDedupKey:   r.usageDedupKey,
+
+			UsageSource:         r.source,
+			MessageOrdinal:      duckUsageOrdinalOrNeg(r.messageOrdinal),
+			InputTokens:         r.inputTok,
+			CacheCreationTokens: r.cacheCr,
+			CacheReadTokens:     r.cacheRd,
+			WebSearchRequests:   r.webSearchRequests,
 		})
 	}
-	return out, nil
+	return &activity.SessionUsageRows{
+		Rows:                     out,
+		DeduplicatedOutputTokens: deduplicatedOutputTokens,
+	}, nil
+}
+
+// duckUsageOrdinalOrNeg renders a nullable message ordinal in
+// activity.UsageRow's COALESCE(message_ordinal, -1) convention.
+func duckUsageOrdinalOrNeg(v any) int64 {
+	o, ok := duckUsageOrdinal(v)
+	if !ok {
+		return -1
+	}
+	return o
 }
 
 func duckSessionUsageDedupKey(r duckActivityReportUsageRow) (string, bool) {
@@ -421,23 +461,24 @@ func (s *Store) activityReportActivity(
 // into an activity.UsageRow, carrying the normalized token amounts and
 // dedup keys the aggregator and per-row cost need.
 type duckActivityReportUsageRow struct {
-	sessionID       string
-	source          string
-	model           string
-	ts              string
-	messageOrdinal  any
-	agent           string
-	claudeMessageID string
-	claudeRequestID string
-	sourceUUID      string
-	usageDedupKey   string
-	inputTok        int
-	outputTok       int
-	cacheCr         int
-	cacheRd         int
-	reasoningTok    int
-	cost            *int64
-	costSource      string
+	sessionID         string
+	source            string
+	model             string
+	ts                string
+	messageOrdinal    any
+	agent             string
+	claudeMessageID   string
+	claudeRequestID   string
+	sourceUUID        string
+	usageDedupKey     string
+	inputTok          int
+	outputTok         int
+	cacheCr           int
+	cacheRd           int
+	reasoningTok      int
+	webSearchRequests int
+	cost              *int64
+	costSource        string
 }
 
 // activityReportUsage returns the usage rows for the candidate sessions
@@ -498,7 +539,7 @@ func (s *Store) activityReportUsage(
 			&r.agent, &r.claudeMessageID, &r.claudeRequestID, &r.sourceUUID,
 			&r.usageDedupKey,
 			&r.inputTok, &r.outputTok, &r.cacheCr, &r.cacheRd,
-			&r.reasoningTok, &r.cost, &r.costSource,
+			&r.reasoningTok, &r.webSearchRequests, &r.cost, &r.costSource,
 		); err != nil {
 			return nil, nil, fmt.Errorf(
 				"scanning duckdb activity report usage: %w", err)
@@ -652,6 +693,10 @@ func duckActivityReportUsageQuery(inClause string) string {
 						WHEN source = 'session' THEN GREATEST(reasoning_tokens, 0)
 						ELSE LEAST(GREATEST(reasoning_tokens, 0), %[2]d)
 					END AS reasoning_tokens_norm,
+					CASE
+						WHEN source = 'message' THEN GREATEST(COALESCE(TRY_CAST(json_extract_string(token_json, '$.server_tool_use.web_search_requests') AS BIGINT), 0), 0)
+						ELSE 0
+					END AS web_search_requests_norm,
 					cost_microdollars, cost_source
 			FROM usage_raw
 		)
@@ -659,6 +704,7 @@ func duckActivityReportUsageQuery(inClause string) string {
 				claude_message_id, claude_request_id, source_uuid, usage_dedup_key,
 				input_tokens_norm, output_tokens_norm,
 				cache_create_norm, cache_read_norm, reasoning_tokens_norm,
+				web_search_requests_norm,
 				cost_microdollars, cost_source
 		FROM usage_normalized
 		WHERE ts >= CAST(? AS TIMESTAMP)
@@ -677,12 +723,13 @@ func duckActivityReportRowStatus(
 	canonicalModel := duckUsageLookupModel(r.model, r.ts)
 	var explicitCost int64
 	var billableInput, billableOutput, billableReasoning, billableCacheCr, billableCacheRd int
+	var billableWebSearch int
 	if r.cost != nil {
 		explicitCost = *r.cost
 		priced = true
 		contributes = true
 	} else if r.inputTok != 0 || r.outputTok != 0 || r.reasoningTok != 0 ||
-		r.cacheCr != 0 || r.cacheRd != 0 {
+		r.cacheCr != 0 || r.cacheRd != 0 || r.webSearchRequests != 0 {
 		contributes = true
 		_, lookup := pricing.Resolve(r.model, canonicalModel)
 		priced = lookup.OK
@@ -691,6 +738,7 @@ func duckActivityReportRowStatus(
 		billableReasoning = r.reasoningTok
 		billableCacheCr = r.cacheCr
 		billableCacheRd = r.cacheRd
+		billableWebSearch = r.webSearchRequests
 	} else {
 		priced = true
 		billableInput = r.inputTok
@@ -703,7 +751,7 @@ func duckActivityReportRowStatus(
 		r.model, canonicalModel,
 		r.inputTok, r.outputTok, r.cacheCr, r.cacheRd,
 		billableInput, billableOutput, billableReasoning,
-		billableCacheCr, billableCacheRd,
+		billableCacheCr, billableCacheRd, billableWebSearch,
 		explicitCost,
 		r.cost != nil,
 		r.source == "message" || duckActivityUsageHasOrdinal(r.messageOrdinal),

@@ -3452,12 +3452,12 @@ func duckUsageLocalDateSQL(f db.UsageFilter) (string, any) {
 
 func duckUsageCTE(f db.UsageFilter, sessionID string) (string, []any) {
 	rawSQL, args := duckUsageRawSQL(f, sessionID)
-	return duckUsageCTEFromRaw(f, rawSQL, args)
+	return duckUsageCTEFromRaw(f, rawSQL, args, true)
 }
 
 func duckDailyUsageCTE(f db.UsageFilter) (string, []any) {
 	rawSQL, args := duckDailyUsageRawSQL(f)
-	return duckUsageCTEFromRaw(f, rawSQL, args)
+	return duckUsageCTEFromRaw(f, rawSQL, args, true)
 }
 
 // duckPriceModelCaseSQL renders the timestamp-aware Kimi canonicalization as
@@ -3484,6 +3484,7 @@ func duckPriceModelCaseSQL() string {
 
 func duckUsageCTEFromRaw(
 	f db.UsageFilter, rawSQL string, args []any,
+	preferCompleteClaudeSnapshots bool,
 ) (string, []any) {
 	localDateSQL, localDateArg := duckUsageLocalDateSQL(f)
 	priceModelSQL := duckPriceModelCaseSQL()
@@ -3500,6 +3501,39 @@ func duckUsageCTEFromRaw(
 	if f.To != "" {
 		datePred += " AND local_date <= ?"
 		dateArgs = append(dateArgs, f.To)
+	}
+	snapshotCTE := ""
+	rankedSource := "usage_windowed"
+	if preferCompleteClaudeSnapshots {
+		snapshotCTE = `,
+		usage_snapshot_ranked AS (
+			SELECT *,
+				CASE
+					WHEN claude_message_id != '' AND claude_request_id != ''
+						THEN ROW_NUMBER() OVER (
+							PARTITION BY session_id, claude_message_id, claude_request_id
+							ORDER BY output_tokens_norm DESC, ts ASC,
+								COALESCE(message_ordinal, -1) ASC
+						)
+					ELSE 1
+				END AS snapshot_rank,
+				CASE
+					WHEN claude_message_id != '' AND claude_request_id != ''
+						THEN SUM(output_tokens_norm) OVER (
+							PARTITION BY session_id, claude_message_id, claude_request_id
+						) - MAX(output_tokens_norm) OVER (
+							PARTITION BY session_id, claude_message_id, claude_request_id
+						)
+					ELSE 0
+				END AS snapshot_deduplicated_output_tokens
+			FROM usage_windowed
+		),
+		usage_snapshot_survivors AS (
+			SELECT * EXCLUDE (snapshot_rank)
+			FROM usage_snapshot_ranked
+			WHERE snapshot_rank = 1
+		)`
+		rankedSource = "usage_snapshot_survivors"
 	}
 	query := fmt.Sprintf(`
 		WITH usage_raw AS (
@@ -3532,6 +3566,13 @@ func duckUsageCTEFromRaw(
 						WHEN source = 'session' THEN GREATEST(reasoning_tokens, 0)
 						ELSE LEAST(GREATEST(reasoning_tokens, 0), %[4]d)
 					END AS reasoning_tokens_norm,
+					-- Anthropic bills server-side web search per request on
+					-- top of tokens. Only per-message rows carry a usage
+					-- blob; usage events never report server tool use.
+					CASE
+						WHEN source = 'message' THEN GREATEST(COALESCE(TRY_CAST(json_extract_string(token_json, '$.server_tool_use.web_search_requests') AS BIGINT), 0), 0)
+						ELSE 0
+					END AS web_search_requests_norm,
 				CASE
 					WHEN claude_message_id != '' AND claude_request_id != ''
 						THEN 'claude:' || claude_message_id || ':' || claude_request_id
@@ -3551,20 +3592,22 @@ func duckUsageCTEFromRaw(
 			SELECT *
 			FROM usage_normalized
 			WHERE %[3]s
-		),
+		)%[6]s,
 		usage_ranked AS (
 			SELECT *,
 				ROW_NUMBER() OVER (
 					PARTITION BY dedup_group
-					ORDER BY ts ASC, session_id ASC, COALESCE(message_ordinal, -1) ASC
+					ORDER BY ts ASC, session_id ASC,
+						COALESCE(message_ordinal, -1) ASC
 				) AS dedup_rank
-			FROM usage_windowed
+			FROM %[7]s
 		),
 		usage_localized AS (
 			SELECT *
 			FROM usage_ranked
 			WHERE dedup_rank = 1
-		)`, rawSQL, localDateSQL, datePred, db.MaxPlausibleTokens, priceModelSQL)
+		)`, rawSQL, localDateSQL, datePred, db.MaxPlausibleTokens,
+		priceModelSQL, snapshotCTE, rankedSource)
 	args = append(args, localDateArg)
 	args = append(args, dateArgs...)
 	return query, args
@@ -3601,25 +3644,28 @@ type duckUsageAggregateRow struct {
 	billableReason        int
 	billableCacheCr       int
 	billableCacheRd       int
+	billableWebSearch     int
 	explicitCost          int64
 	reportedCostRows      int
 	authoritativeCost     int64
 	authoritativeCostRows int
+	snapshotDedupOutput   int
 }
 
 type duckSessionUsageRow struct {
-	sessionID      string
-	messageOrdinal sql.NullInt64
-	source         string
-	ts             string
-	model          string
-	inputTok       int
-	outputTok      int
-	cacheCr        int
-	cacheRd        int
-	reasoningTok   int
-	cost           sql.NullInt64
-	costSource     string
+	sessionID         string
+	messageOrdinal    sql.NullInt64
+	source            string
+	ts                string
+	model             string
+	inputTok          int
+	outputTok         int
+	cacheCr           int
+	cacheRd           int
+	reasoningTok      int
+	webSearchRequests int
+	cost              sql.NullInt64
+	costSource        string
 }
 
 func duckUsageLookupModel(model, ts string) string {
@@ -3638,6 +3684,7 @@ func duckUsageAggregateCost(
 	model string,
 	inputTok, outputTok, cacheCr, cacheRd int,
 	billableInput, billableOutput, billableReasoning, billableCacheCr, billableCacheRd int,
+	billableWebSearchRequests int,
 	explicitCost int64,
 	hasReportedCost bool,
 	requestScoped bool,
@@ -3647,14 +3694,20 @@ func duckUsageAggregateCost(
 		model, model,
 		inputTok, outputTok, cacheCr, cacheRd,
 		billableInput, billableOutput, billableReasoning,
-		billableCacheCr, billableCacheRd,
+		billableCacheCr, billableCacheRd, billableWebSearchRequests,
 		explicitCost, hasReportedCost, requestScoped, pricing)
 }
 
+// duckUsageAggregateResolvedCost prices one deduped usage row.
+// billableWebSearchRequests is the Anthropic per-request web search fee's
+// input; the SQL zeroes it for rows that carry their own reported cost, the
+// same way it zeroes the billable token counts, so a reported cost is never
+// topped up with a fee it already settles.
 func duckUsageAggregateResolvedCost(
 	reportedModel, canonicalModel string,
 	inputTok, outputTok, cacheCr, cacheRd int,
 	billableInput, billableOutput, billableReasoning, billableCacheCr, billableCacheRd int,
+	billableWebSearchRequests int,
 	explicitCost int64,
 	hasReportedCost bool,
 	requestScoped bool,
@@ -3666,7 +3719,7 @@ func duckUsageAggregateResolvedCost(
 	if !hasReportedCost &&
 		explicitCost == 0 &&
 		inputTok == 0 && outputTok == 0 && cacheCr == 0 && cacheRd == 0 &&
-		!hasBillableTokens {
+		!hasBillableTokens && billableWebSearchRequests == 0 {
 		pricing.RecordResolvedComputed(reportedModel, pricedModel, lookup)
 		return money.Money{}, money.Money{}, true, false, nil
 	}
@@ -3675,6 +3728,12 @@ func duckUsageAggregateResolvedCost(
 		requestScoped,
 		billableInput, billableOutput, billableReasoning,
 		billableCacheCr, billableCacheRd)
+	if err != nil {
+		return money.Money{}, money.Money{}, false, false,
+			fmt.Errorf("pricing duckdb usage for model %q: %w", reportedModel, err)
+	}
+	computed, err = export.AddWebSearchFee(
+		computed, billableWebSearchRequests)
 	if err != nil {
 		return money.Money{}, money.Money{}, false, false,
 			fmt.Errorf("pricing duckdb usage for model %q: %w", reportedModel, err)
@@ -3748,18 +3807,27 @@ func duckSessionUsageRowCost(
 		return money.Money{Microdollars: r.cost.Int64}, true, true, nil
 	}
 	if r.inputTok == 0 && r.outputTok == 0 && r.reasoningTok == 0 &&
-		r.cacheCr == 0 && r.cacheRd == 0 {
+		r.cacheCr == 0 && r.cacheRd == 0 && r.webSearchRequests == 0 {
 		return money.Money{}, true, false, nil
 	}
 	_, lookup := pricing.Resolve(r.model, duckSessionUsageLookupModel(r))
 	if !lookup.OK {
-		return money.Money{}, false, true, nil
+		fee, feeErr := export.WebSearchFee(r.webSearchRequests)
+		if feeErr != nil {
+			return money.Money{}, false, false, feeErr
+		}
+		return fee, false, true, nil
 	}
 	requestScoped := r.source == "message" || r.messageOrdinal.Valid
 	cost, err := lookup.Rates.CostForTokensScoped(
 		requestScoped,
 		r.inputTok, r.outputTok, r.reasoningTok, r.cacheCr, r.cacheRd,
 	)
+	if err != nil {
+		return money.Money{}, false, false,
+			fmt.Errorf("pricing duckdb session usage for model %q: %w", r.model, err)
+	}
+	cost, err = export.AddWebSearchFee(cost, r.webSearchRequests)
 	if err != nil {
 		return money.Money{}, false, false,
 			fmt.Errorf("pricing duckdb session usage for model %q: %w", r.model, err)
@@ -3783,6 +3851,7 @@ func duckSessionUsageBreakdownEntry(
 		OutputTokens:             r.outputTok,
 		CacheCreationInputTokens: r.cacheCr,
 		CacheReadInputTokens:     r.cacheRd,
+		WebSearchRequests:        r.webSearchRequests,
 		Cost:                     cost,
 		HasCost:                  priced,
 	}
@@ -3794,16 +3863,12 @@ func duckSessionUsageBreakdownEntry(
 }
 
 func duckSessionUsageBreakdownLabel(r duckSessionUsageRow) string {
+	var ordinal *int
 	if r.messageOrdinal.Valid {
-		if r.source == "message" {
-			return fmt.Sprintf("Prompt %d", r.messageOrdinal.Int64+1)
-		}
-		return fmt.Sprintf("Step %d", r.messageOrdinal.Int64+1)
+		v := int(r.messageOrdinal.Int64)
+		ordinal = &v
 	}
-	if r.source != "" {
-		return r.source
-	}
-	return "usage"
+	return db.SessionUsageBreakdownLabel(ordinal, r.source)
 }
 
 func (s *Store) forEachDailyUsageAggregateRow(
@@ -3837,6 +3902,7 @@ func (s *Store) forEachDailyUsageAggregateRow(
 			CAST(0 AS BIGINT) AS billable_reasoning_tokens,
 			CASE WHEN cost_microdollars IS NULL OR cost_source = 'copilot-reported' THEN cache_create_norm ELSE 0 END AS billable_cache_creation_tokens,
 			CASE WHEN cost_microdollars IS NULL OR cost_source = 'copilot-reported' THEN cache_read_norm ELSE 0 END AS billable_cache_read_tokens,
+			CASE WHEN cost_microdollars IS NULL OR cost_source = 'copilot-reported' THEN web_search_requests_norm ELSE 0 END AS billable_web_search_requests,
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source != 'copilot-reported' THEN cost_microdollars ELSE 0 END AS explicit_cost,
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source != 'copilot-reported' THEN 1 ELSE 0 END AS reported_cost_rows,
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source = 'copilot-reported' THEN cost_microdollars ELSE 0 END AS authoritative_cost,
@@ -3856,6 +3922,7 @@ func (s *Store) forEachDailyUsageAggregateRow(
 			&r.inputTok, &r.outputTok, &r.cacheCr, &r.cacheRd,
 			&r.billableInput, &r.billableOutput, &r.billableReason,
 			&r.billableCacheCr, &r.billableCacheRd,
+			&r.billableWebSearch,
 			&r.explicitCost, &r.reportedCostRows,
 			&r.authoritativeCost, &r.authoritativeCostRows,
 		); err != nil {
@@ -3922,7 +3989,7 @@ func (s *Store) GetDailyUsage(
 			r.model, r.priceModel,
 			r.inputTok, r.outputTok, r.cacheCr, r.cacheRd,
 			r.billableInput, r.billableOutput, r.billableReason,
-			r.billableCacheCr, r.billableCacheRd,
+			r.billableCacheCr, r.billableCacheRd, r.billableWebSearch,
 			r.explicitCost,
 			r.reportedCostRows > 0,
 			r.source == "message" || r.messageOrdinal.Valid,
@@ -4222,6 +4289,7 @@ func (s *Store) forEachSessionUsageAggregateRow(
 			display_name, started_at,
 			input_tokens_norm AS input_tokens,
 			output_tokens_norm AS output_tokens,
+			snapshot_deduplicated_output_tokens,
 			cache_create_norm AS cache_creation_tokens,
 			cache_read_norm AS cache_read_tokens,
 			CASE WHEN cost_microdollars IS NULL OR cost_source = 'copilot-reported' THEN input_tokens_norm ELSE 0 END AS billable_input_tokens,
@@ -4233,6 +4301,7 @@ func (s *Store) forEachSessionUsageAggregateRow(
 			CAST(0 AS BIGINT) AS billable_reasoning_tokens,
 			CASE WHEN cost_microdollars IS NULL OR cost_source = 'copilot-reported' THEN cache_create_norm ELSE 0 END AS billable_cache_creation_tokens,
 			CASE WHEN cost_microdollars IS NULL OR cost_source = 'copilot-reported' THEN cache_read_norm ELSE 0 END AS billable_cache_read_tokens,
+			CASE WHEN cost_microdollars IS NULL OR cost_source = 'copilot-reported' THEN web_search_requests_norm ELSE 0 END AS billable_web_search_requests,
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source != 'copilot-reported' THEN cost_microdollars ELSE 0 END AS explicit_cost,
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source != 'copilot-reported' THEN 1 ELSE 0 END AS reported_cost_rows,
 			CASE WHEN cost_microdollars IS NOT NULL AND cost_source = 'copilot-reported' THEN cost_microdollars ELSE 0 END AS authoritative_cost,
@@ -4252,9 +4321,11 @@ func (s *Store) forEachSessionUsageAggregateRow(
 			&r.sessionID, &r.project, &r.agent, &r.model,
 			&r.priceModel, &r.source, &r.messageOrdinal,
 			&r.displayName, &startedAt,
-			&r.inputTok, &r.outputTok, &r.cacheCr, &r.cacheRd,
+			&r.inputTok, &r.outputTok, &r.snapshotDedupOutput,
+			&r.cacheCr, &r.cacheRd,
 			&r.billableInput, &r.billableOutput, &r.billableReason,
 			&r.billableCacheCr, &r.billableCacheRd,
+			&r.billableWebSearch,
 			&r.explicitCost, &r.reportedCostRows,
 			&r.authoritativeCost, &r.authoritativeCostRows,
 		); err != nil {
@@ -4287,7 +4358,8 @@ func (s *Store) sessionUsageRowCount(
 			OR output_tokens_norm != 0
 			OR cache_create_norm != 0
 			OR cache_read_norm != 0
-			OR reasoning_tokens_norm != 0`
+			OR reasoning_tokens_norm != 0
+			OR web_search_requests_norm != 0`
 	var count int
 	if err := s.queryRowContext(ctx, query, args...).
 		Scan(&count); err != nil {
@@ -4305,7 +4377,8 @@ func (s *Store) sessionUsageRows(
 		SELECT session_id, message_ordinal, source, ts, model,
 			input_tokens_norm, output_tokens_norm,
 			cache_create_norm, cache_read_norm,
-			reasoning_tokens_norm, cost_microdollars, cost_source
+			reasoning_tokens_norm, web_search_requests_norm,
+			cost_microdollars, cost_source
 		FROM usage_localized
 		ORDER BY ts ASC, session_id ASC,
 			COALESCE(message_ordinal, -1) ASC,
@@ -4323,7 +4396,7 @@ func (s *Store) sessionUsageRows(
 		if err := rows.Scan(
 			&r.sessionID, &r.messageOrdinal, &r.source, &ts, &r.model,
 			&r.inputTok, &r.outputTok, &r.cacheCr, &r.cacheRd,
-			&r.reasoningTok, &r.cost, &r.costSource,
+			&r.reasoningTok, &r.webSearchRequests, &r.cost, &r.costSource,
 		); err != nil {
 			return nil, fmt.Errorf("scanning duckdb session usage row: %w", err)
 		}
@@ -4362,7 +4435,7 @@ func (s *Store) GetTopSessionsByCost(
 				r.model, r.priceModel,
 				r.inputTok, r.outputTok, r.cacheCr, r.cacheRd,
 				r.billableInput, r.billableOutput, r.billableReason,
-				r.billableCacheCr, r.billableCacheRd,
+				r.billableCacheCr, r.billableCacheRd, r.billableWebSearch,
 				r.explicitCost,
 				r.reportedCostRows > 0,
 				r.source == "message" || r.messageOrdinal.Valid,
@@ -4556,10 +4629,12 @@ func (s *Store) GetSessionUsage(
 	var totalCost money.Money
 	var authoritativeCost *money.Money
 	var hasComputedCost, hasReportedCost bool
+	deduplicatedOutputTokens := 0
 	hasRows := false
 	err = s.forEachSessionUsageAggregateRow(
 		ctx, db.UsageFilter{}, sessionID,
 		func(r duckUsageAggregateRow) error {
+			deduplicatedOutputTokens += r.snapshotDedupOutput
 			if r.authoritativeCostRows > 0 {
 				v := money.Money{Microdollars: r.authoritativeCost}
 				authoritativeCost = &v
@@ -4568,7 +4643,7 @@ func (s *Store) GetSessionUsage(
 				r.model, r.priceModel,
 				r.inputTok, r.outputTok, r.cacheCr, r.cacheRd,
 				r.billableInput, r.billableOutput, r.billableReason,
-				r.billableCacheCr, r.billableCacheRd,
+				r.billableCacheCr, r.billableCacheRd, r.billableWebSearch,
 				r.explicitCost,
 				r.reportedCostRows > 0,
 				r.source == "message" || r.messageOrdinal.Valid,
@@ -4632,7 +4707,7 @@ func (s *Store) GetSessionUsage(
 	}
 	out := &db.SessionUsage{
 		SessionID: sessionID, Agent: sess.Agent, Project: sess.Project,
-		TotalOutputTokens: sess.TotalOutputTokens,
+		TotalOutputTokens: max(sess.TotalOutputTokens-deduplicatedOutputTokens, 0),
 		PeakContextTokens: sess.PeakContextTokens,
 		HasTokenData:      hasRows || sess.HasTotalOutputTokens || sess.HasPeakContextTokens,
 		Models:            sortedBoolKeys(models),
@@ -4652,5 +4727,6 @@ func (s *Store) GetSessionUsage(
 	if out.HasCost {
 		out.AICredits = db.AICreditsFromCost(sess.Agent, out.Cost)
 	}
+	out.CostUSD = db.CostUSDFromCost(out.HasCost, out.Cost)
 	return out, nil
 }

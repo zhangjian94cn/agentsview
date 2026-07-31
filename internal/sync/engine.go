@@ -13146,6 +13146,20 @@ func (e *Engine) SyncSingleSessionContext(
 		}
 	}
 
+	preserved, err = e.processAndWriteSessionFile(ctx, file)
+	return err
+}
+
+// processAndWriteSessionFile runs one discovered session source through
+// processFile and commits the result, mirroring collectAndBatch's
+// exclusion, tombstone, incremental, and full-write handling for a
+// single file. It reports whether the write preserved an existing
+// archived session instead of replacing it, so callers can skip their
+// change event. The caller must hold syncMu.
+func (e *Engine) processAndWriteSessionFile(
+	ctx context.Context, file parser.DiscoveredFile,
+) (preserved bool, err error) {
+	path := file.Path
 	res := e.processFile(ctx, file)
 	defer e.retentionBudget().scavengeIfNeeded()
 	defer res.retentionLease.Release()
@@ -13153,10 +13167,10 @@ func (e *Engine) SyncSingleSessionContext(
 		if res.cacheSkip && res.mtime != 0 && !res.noCacheSkip {
 			e.cacheSkip(res.skipCacheKey(path), res.mtime, res.sourceFingerprint)
 		}
-		return res.err
+		return false, res.err
 	}
 	if res.skip {
-		return nil
+		return false, nil
 	}
 	if res.cacheSkip {
 		e.clearSkip(res.skipCacheKey(path))
@@ -13175,7 +13189,7 @@ func (e *Engine) SyncSingleSessionContext(
 	if _, err := e.deleteParserExcludedSessions(
 		res, sourceAllowsParserExclusions,
 	); err != nil {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"delete parser-excluded sessions: %w", err,
 		)
 	}
@@ -13191,7 +13205,7 @@ func (e *Engine) SyncSingleSessionContext(
 				ctx, member.sessionID,
 			)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if !allowed {
 				continue
@@ -13200,7 +13214,7 @@ func (e *Engine) SyncSingleSessionContext(
 				ctx, e.machine, string(file.Agent),
 				member.sessionID, member.filePath,
 			); err != nil {
-				return fmt.Errorf(
+				return false, fmt.Errorf(
 					"tombstone source-missing member %s: %w",
 					member.sessionID, err,
 				)
@@ -13212,13 +13226,13 @@ func (e *Engine) SyncSingleSessionContext(
 	// append-only JSONL that was already synced).
 	if res.incremental != nil {
 		if err := e.writeIncremental(res.incremental); err != nil {
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 
 	if len(res.results) == 0 {
-		return nil
+		return false, nil
 	}
 
 	for _, pr := range res.results {
@@ -13237,7 +13251,7 @@ func (e *Engine) SyncSingleSessionContext(
 			// stored data version, or the next container parse would
 			// compare the member as unchanged and never repair it.
 			e.markStaleFailedMemberWrite(write)
-			return fmt.Errorf("write session %s: %w",
+			return false, fmt.Errorf("write session %s: %w",
 				pr.Session.ID, err)
 		} else if errors.Is(err, errSessionPreserved) {
 			preserved = true
@@ -13251,7 +13265,7 @@ func (e *Engine) SyncSingleSessionContext(
 		log.Printf("link subagent sessions: %v", err)
 	}
 
-	return nil
+	return preserved, nil
 }
 
 func (e *Engine) applyWorktreeMappingToSingleSession(

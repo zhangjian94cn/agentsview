@@ -108,7 +108,7 @@ type sqliteSessionUsageOrderedRow struct {
 
 func (db *DB) GetSessionUsageRows(
 	ctx context.Context, ids []string,
-) ([]activity.UsageRow, error) {
+) (*activity.SessionUsageRows, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -155,20 +155,39 @@ func (db *DB) GetSessionUsageRows(
 	sort.SliceStable(rowsAcc, func(i, j int) bool {
 		return sqliteSessionUsageRowLess(rowsAcc[i], rowsAcc[j], sessionOrder)
 	})
+	snapshotRows := make([]activity.UsageRow, len(rowsAcc))
+	for i, o := range rowsAcc {
+		_, outputTok, _, _, _ := sqliteSessionUsageRowTokens(o.scan)
+		snapshotRows[i] = activity.UsageRow{
+			SessionID:       o.scan.sessionID,
+			OutputTokens:    outputTok,
+			ClaudeMessageID: o.scan.claudeMessageID,
+			ClaudeRequestID: o.scan.claudeRequestID,
+		}
+	}
+	snapshotMask := activity.ClaudeSnapshotSurvivorMask(snapshotRows)
 	seen := make(map[usageDedupToken]struct{})
+	deduplicatedOutputTokens := make(map[string]int)
 	out := make([]activity.UsageRow, 0, len(rowsAcc))
-	for _, o := range rowsAcc {
+	for i, o := range rowsAcc {
+		if !snapshotMask[i] {
+			deduplicatedOutputTokens[o.scan.sessionID] +=
+				snapshotRows[i].OutputTokens
+			continue
+		}
 		r := o.scan
+		inputTok, outputTok, cacheCrTok, cacheRdTok, _ :=
+			sqliteSessionUsageRowTokens(r)
 		if key, ok := usageDedupTokenForRow(
 			r.usageSource, r.agent, r.claudeMessageID,
 			r.claudeRequestID, r.sourceUUID, r.usageDedupKey,
 		); ok {
 			if _, dup := seen[key]; dup {
+				deduplicatedOutputTokens[r.sessionID] += outputTok
 				continue
 			}
 			seen[key] = struct{}{}
 		}
-		_, outputTok, _, _, _ := sqliteSessionUsageRowTokens(r)
 		costRow := r
 		var sessionCost *money.Money
 		if r.costSource == CopilotReportedCostSource && r.cost.Valid {
@@ -200,9 +219,39 @@ func (db *DB) GetSessionUsageRows(
 			ClaudeRequestID: r.claudeRequestID,
 			SourceUUID:      r.sourceUUID,
 			UsageDedupKey:   r.usageDedupKey,
+
+			UsageSource:         r.usageSource,
+			MessageOrdinal:      usageRowMessageOrdinal(r.messageOrdinal),
+			InputTokens:         inputTok,
+			CacheCreationTokens: cacheCrTok,
+			CacheReadTokens:     cacheRdTok,
+			WebSearchRequests: usageRowWebSearchRequests(
+				r.usageSource, r.tokenJSON),
 		})
 	}
-	return out, nil
+	return &activity.SessionUsageRows{
+		Rows:                     out,
+		DeduplicatedOutputTokens: deduplicatedOutputTokens,
+	}, nil
+}
+
+// nullInt64Pointer converts a nullable message ordinal into the pointer
+// shape SessionUsageBreakdownEntry and activity.UsageRow use.
+func nullInt64Pointer(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	out := int(v.Int64)
+	return &out
+}
+
+// usageRowMessageOrdinal renders a nullable message ordinal in
+// activity.UsageRow's COALESCE(message_ordinal, -1) convention.
+func usageRowMessageOrdinal(v sql.NullInt64) int64 {
+	if !v.Valid {
+		return -1
+	}
+	return v.Int64
 }
 
 func sqliteSessionUsageRowTokens(
@@ -446,7 +495,9 @@ func (db *DB) activityReportUsageFrom(
 	sortActivityReportUsageCandidates(candidates)
 	baseRows := make([]activity.UsageRow, len(candidates))
 	for i, candidate := range candidates {
-		baseRows[i] = candidate.row
+		row := candidate.row
+		_, row.OutputTokens, _, _, _ = dailyUsageRowTokens(candidate.scan)
+		baseRows[i] = row
 	}
 	mask := activity.UsageSurvivorMask(
 		q.RangeStart, q.RangeEnd, q.EffectiveEnd, baseRows,
@@ -705,22 +756,33 @@ func sqliteActivityReportRowStatus(
 			r.cacheCreationInputTokens, r.cacheReadInputTokens)
 	}
 
+	webSearches := usageRowWebSearchRequests(r.usageSource, r.tokenJSON)
+
 	if r.cost.Valid {
 		pricing.RecordResolvedReported(r.model, pricedModel, lookup)
 		return money.Money{Microdollars: r.cost.Int64}, true, true, nil
 	}
 	if inTok == 0 && outTok == 0 && reasoningTok == 0 &&
-		crTok == 0 && rdTok == 0 {
+		crTok == 0 && rdTok == 0 && webSearches == 0 {
 		return money.Money{}, true, false, nil
 	}
 	if !lookup.OK {
 		pricing.RecordResolvedComputed(r.model, pricedModel, lookup)
-		return money.Money{}, false, true, nil
+		fee, feeErr := export.WebSearchFee(webSearches)
+		if feeErr != nil {
+			return money.Money{}, false, false, feeErr
+		}
+		return fee, false, true, nil
 	}
 	requestScoped := usageRowIsRequestScoped(r.usageSource, r.messageOrdinal)
 	cost, err = lookup.Rates.CostForTokensScoped(
 		requestScoped,
 		inTok, outTok, reasoningTok, crTok, rdTok)
+	if err != nil {
+		return money.Money{}, false, false,
+			fmt.Errorf("pricing activity usage for model %q: %w", r.model, err)
+	}
+	cost, err = export.AddWebSearchFee(cost, webSearches)
 	if err != nil {
 		return money.Money{}, false, false,
 			fmt.Errorf("pricing activity usage for model %q: %w", r.model, err)

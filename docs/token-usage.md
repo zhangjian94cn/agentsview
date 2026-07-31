@@ -335,6 +335,25 @@ both fetched and embedded catalogs. Processing variants such as Batch, Flex,
 Priority, regional, and one-hour cache pricing are not inferred when the stored
 usage does not identify that service tier.
 
+### Anthropic Web Search Fee
+
+Anthropic charges a flat
+[$10 per 1,000 server-side web search requests](https://docs.claude.com/en/docs/agents-and-tools/tool-use/web-search-tool)
+on top of tokens. That fee is not a per-token rate, so it lives outside the
+`model_pricing` catalog as a fixed $0.01 per request. AgentsView adds it to any
+usage row whose stored `token_usage` reports
+`server_tool_use.web_search_requests`, and `session usage --format json`
+reports the per-row count as `web_search_requests` so the charge is auditable.
+A row that carries an authoritative reported cost is left alone, since that
+cost already settles the whole row.
+
+Claude Code runs each `WebSearch` in an out-of-band side call and writes a zero
+counter on the assistant message, so AgentsView takes the count from the linked
+tool result instead. That side call's own tokens — tens of thousands of input
+tokens on a Haiku model per search — are not written to the transcript at all
+and are therefore a known undercount: AgentsView records the fee, not the
+hidden tokens.
+
 As of 0.32.0, the embedded fallback includes `claude-opus-4-7` at the same Opus
 tier used for 4.6 and 4.8, so offline reports and fresh installs price Opus 4.7
 sessions without waiting for a live LiteLLM fetch. 0.33.0 adds `claude-fable-5`

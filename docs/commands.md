@@ -524,6 +524,10 @@ If the AgentsView server is already running, the command reads the current
 database state. If no server is running, it performs an on-demand sync for the
 requested session first.
 
+As of 0.40.0, the reported totals include every subagent transcript the session
+spawned, so the cost matches what the session actually spent. `token-use` has no
+opt-out; use `agentsview session usage <id> --own-only` for own-session numbers.
+
 **Example:**
 
 ```bash
@@ -540,10 +544,15 @@ agentsview token-use 550e8400-e29b-41d4-a716-446655440000
   "has_token_data": true,
   "cost": {"microdollars": 2410000},
   "has_cost": true,
+  "cost_usd": 2.41,
   "models": ["claude-opus-4-7"],
   "server_running": false
 }
 ```
+
+`cost_usd` is a deprecated compatibility alias for `cost.microdollars / 1e6`
+and will be removed in a future release; new consumers should read
+`cost.microdollars` directly.
 
 See [`agentsview session usage`](/session-api/#agentsview-session-usage) for the
 full field reference and exit-code contract.
@@ -981,7 +990,12 @@ agentsview session sync <path-or-id>     # parse + insert
 agentsview session watch <id>            # NDJSON event stream
 agentsview session search <pattern>      # content search across sessions
 agentsview session usage <id>            # token usage and cost estimate
+agentsview session usage <id> --own-only # exclude subagent transcripts
 ```
+
+`session usage` attributes each subagent transcript's spend to the session that
+spawned it, so a parent that delegated most of its work still reports the full
+cost. `--own-only` restores the older own-session output.
 
 `session search` supports substring (default), `--regex`, `--fts`, `--semantic`,
 and `--hybrid` modes. Semantic and hybrid results can be scoped with

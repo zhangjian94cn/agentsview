@@ -100,7 +100,7 @@ type pgSessionUsageOrderedRow struct {
 
 func (s *Store) GetSessionUsageRows(
 	ctx context.Context, ids []string,
-) ([]activity.UsageRow, error) {
+) (*activity.SessionUsageRows, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -147,31 +147,61 @@ func (s *Store) GetSessionUsageRows(
 	sort.SliceStable(rowsAcc, func(i, j int) bool {
 		return pgSessionUsageRowLess(rowsAcc[i], rowsAcc[j], sessionOrder)
 	})
+	snapshotRows := make([]activity.UsageRow, len(rowsAcc))
+	for i, o := range rowsAcc {
+		_, outputTok, _, _, _ := pgDailyUsageRowTokens(
+			pgDailyUsageScanRow{
+				messageOrdinal:           o.scan.messageOrdinal,
+				usageSource:              o.scan.usageSource,
+				tokenJSON:                o.scan.tokenJSON,
+				inputTokens:              o.scan.inputTokens,
+				outputTokens:             o.scan.outputTokens,
+				cacheCreationInputTokens: o.scan.cacheCreationInputTokens,
+				cacheReadInputTokens:     o.scan.cacheReadInputTokens,
+				reasoningTokens:          o.scan.reasoningTokens,
+			},
+		)
+		snapshotRows[i] = activity.UsageRow{
+			SessionID:       o.scan.sessionID,
+			OutputTokens:    outputTok,
+			ClaudeMessageID: o.scan.claudeMessageID,
+			ClaudeRequestID: o.scan.claudeRequestID,
+		}
+	}
+	snapshotMask := activity.ClaudeSnapshotSurvivorMask(snapshotRows)
 	seen := make(map[pgUsageDedupToken]struct{})
+	deduplicatedOutputTokens := make(map[string]int)
 	out := make([]activity.UsageRow, 0, len(rowsAcc))
-	for _, o := range rowsAcc {
+	for i, o := range rowsAcc {
+		if !snapshotMask[i] {
+			deduplicatedOutputTokens[o.scan.sessionID] +=
+				snapshotRows[i].OutputTokens
+			continue
+		}
 		r := o.scan
+		inputTok, outputTok, cacheCrTok, cacheRdTok, _ :=
+			pgDailyUsageRowTokens(
+				pgDailyUsageScanRow{
+					messageOrdinal:           r.messageOrdinal,
+					usageSource:              r.usageSource,
+					tokenJSON:                r.tokenJSON,
+					inputTokens:              r.inputTokens,
+					outputTokens:             r.outputTokens,
+					cacheCreationInputTokens: r.cacheCreationInputTokens,
+					cacheReadInputTokens:     r.cacheReadInputTokens,
+					reasoningTokens:          r.reasoningTokens,
+				},
+			)
 		if key, ok := pgUsageDedupTokenForRow(
 			r.usageSource, r.agent, r.claudeMessageID,
 			r.claudeRequestID, r.sourceUUID, r.usageDedupKey,
 		); ok {
 			if _, dup := seen[key]; dup {
+				deduplicatedOutputTokens[r.sessionID] += outputTok
 				continue
 			}
 			seen[key] = struct{}{}
 		}
-		_, outputTok, _, _, _ := pgDailyUsageRowTokens(
-			pgDailyUsageScanRow{
-				messageOrdinal:           r.messageOrdinal,
-				usageSource:              r.usageSource,
-				tokenJSON:                r.tokenJSON,
-				inputTokens:              r.inputTokens,
-				outputTokens:             r.outputTokens,
-				cacheCreationInputTokens: r.cacheCreationInputTokens,
-				cacheReadInputTokens:     r.cacheReadInputTokens,
-				reasoningTokens:          r.reasoningTokens,
-			},
-		)
 		costRow := r
 		var sessionCost *money.Money
 		if r.costSource == db.CopilotReportedCostSource && r.cost.Valid {
@@ -204,9 +234,39 @@ func (s *Store) GetSessionUsageRows(
 			ClaudeRequestID: r.claudeRequestID,
 			SourceUUID:      r.sourceUUID,
 			UsageDedupKey:   r.usageDedupKey,
+
+			UsageSource:         r.usageSource,
+			MessageOrdinal:      pgUsageRowMessageOrdinal(r.messageOrdinal),
+			InputTokens:         inputTok,
+			CacheCreationTokens: cacheCrTok,
+			CacheReadTokens:     cacheRdTok,
+			WebSearchRequests: pgUsageRowWebSearchRequests(
+				r.usageSource, r.tokenJSON),
 		})
 	}
-	return out, nil
+	return &activity.SessionUsageRows{
+		Rows:                     out,
+		DeduplicatedOutputTokens: deduplicatedOutputTokens,
+	}, nil
+}
+
+// pgNullInt64Pointer converts a nullable message ordinal into the pointer
+// shape SessionUsageBreakdownEntry uses.
+func pgNullInt64Pointer(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	out := int(v.Int64)
+	return &out
+}
+
+// pgUsageRowMessageOrdinal renders a nullable message ordinal in
+// activity.UsageRow's COALESCE(message_ordinal, -1) convention.
+func pgUsageRowMessageOrdinal(v sql.NullInt64) int64 {
+	if !v.Valid {
+		return -1
+	}
+	return v.Int64
 }
 
 func pgSessionUsageRowLess(
@@ -471,7 +531,9 @@ func (s *Store) activityReportUsage(
 	})
 	baseRows := make([]activity.UsageRow, len(rowsAcc))
 	for i, o := range rowsAcc {
-		baseRows[i] = o.row
+		row := o.row
+		_, row.OutputTokens, _, _, _ = pgDailyUsageRowTokens(o.scan)
+		baseRows[i] = row
 	}
 	mask := activity.UsageSurvivorMask(q.RangeStart, q.RangeEnd, q.EffectiveEnd, baseRows)
 	out = make([]activity.UsageRow, 0, len(rowsAcc))
@@ -519,23 +581,33 @@ func pgActivityReportRowStatus(
 	pricedModel, lookup := pricing.Resolve(
 		r.model, pgUsageLookupModel(r.model, r.ts))
 	inTok, outTok, crTok, rdTok, reasoningTok := pgDailyUsageRowTokens(r)
+	webSearches := pgUsageRowWebSearchRequests(r.usageSource, r.tokenJSON)
 
 	if r.cost.Valid {
 		pricing.RecordResolvedReported(r.model, pricedModel, lookup)
 		return money.Money{Microdollars: r.cost.Int64}, true, true, nil
 	}
 	if inTok == 0 && outTok == 0 && reasoningTok == 0 &&
-		crTok == 0 && rdTok == 0 {
+		crTok == 0 && rdTok == 0 && webSearches == 0 {
 		return money.Money{}, true, false, nil
 	}
 	if !lookup.OK {
 		pricing.RecordResolvedComputed(r.model, pricedModel, lookup)
-		return money.Money{}, false, true, nil
+		fee, feeErr := export.WebSearchFee(webSearches)
+		if feeErr != nil {
+			return money.Money{}, false, false, feeErr
+		}
+		return fee, false, true, nil
 	}
 	requestScoped := pgUsageRowIsRequestScoped(r.usageSource, r.messageOrdinal)
 	cost, err = lookup.Rates.CostForTokensScoped(
 		requestScoped,
 		inTok, outTok, reasoningTok, crTok, rdTok)
+	if err != nil {
+		return money.Money{}, false, false,
+			fmt.Errorf("pricing pg activity usage for model %q: %w", r.model, err)
+	}
+	cost, err = export.AddWebSearchFee(cost, webSearches)
 	if err != nil {
 		return money.Money{}, false, false,
 			fmt.Errorf("pricing pg activity usage for model %q: %w", r.model, err)

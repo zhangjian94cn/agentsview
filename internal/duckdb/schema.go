@@ -13,10 +13,10 @@ import (
 // SchemaVersion is the version of the DuckDB mirror schema created by
 // createSchema. The mirror schema is create-only: there are no in-place
 // migrations between versions. A version mismatch means the mirror file
-// must be rebuilt with 'agentsview duckdb push --full'. v8 adds
-// sessions.source_archive_id and the source_worktree_project_mappings
-// mirror table on top of the schema-v7 mainline shape.
-const SchemaVersion = 8
+// must be rebuilt with 'agentsview duckdb push --full'. v9 combines the
+// usage-accounting rebuild boundary with sessions.source_archive_id and the
+// source_worktree_project_mappings mirror table added on top of schema v7.
+const SchemaVersion = 9
 
 const schemaVersionMetadataKey = "agentsview_schema_version"
 
@@ -740,7 +740,7 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 }
 
 // createSchema creates the DuckDB mirror schema on a fresh file. Mirror
-// schema v4 has no in-place migrations: an existing file whose shape or
+// schema v9 has no in-place migrations: an existing file whose shape or
 // version does not match is rejected by CheckSchemaCompat and must be
 // rebuilt with 'agentsview duckdb push --full' rather than patched here.
 func createSchema(ctx context.Context, db *sql.DB) error {

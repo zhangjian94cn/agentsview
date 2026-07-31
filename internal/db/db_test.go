@@ -1009,8 +1009,13 @@ func TestMigration_ToolResultEventsTable(t *testing.T) {
 }
 
 func TestCurrentDataVersionVibeCachedTokensAndProjectIdentityReparse(t *testing.T) {
-	assert.Equal(t, 77, CurrentDataVersion(),
-		"version 77 reparses Vibe usage and project identity snapshots")
+	assert.Equal(t, 78, CurrentDataVersion(),
+		"current version includes the Vibe usage and project identity reparse")
+}
+
+func TestCurrentDataVersionClaudeWebSearchAccounting(t *testing.T) {
+	assert.Equal(t, 78, CurrentDataVersion(),
+		"recording billed Claude web searches requires a data version bump")
 }
 
 func TestInsertMessages_PreservesToolResultEvents(t *testing.T) {
