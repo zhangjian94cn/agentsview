@@ -499,7 +499,9 @@ func (db *DB) loadActivityReportUsageCandidatesFrom(
 		rowsSQL := dailyUsageRowsSQLWithWhere(
 			usageMessageEligibility+" AND m.session_id IN "+ph,
 			usageEventEligibility+" AND ue.session_id IN "+ph)
-		query := dailyUsageRowSelectFromRowsWithMachine(rowsSQL, true) + `
+		query := dailyUsageRowSelectFromRowsWithBreakdowns(
+			rowsSQL, true, false,
+		) + `
 			AND u.ts >= ? AND u.ts <= ?`
 
 		args := make([]any, 0, len(chunkArgs)*2+2)
@@ -514,7 +516,7 @@ func (db *DB) loadActivityReportUsageCandidatesFrom(
 		defer rows.Close()
 
 		for rows.Next() {
-			r, scanErr := scanDailyUsageRowWithMachine(rows, true)
+			r, scanErr := scanDailyUsageRowWithBreakdowns(rows, true, false)
 			if scanErr != nil {
 				return fmt.Errorf(
 					"scanning activity report usage: %w", scanErr)
