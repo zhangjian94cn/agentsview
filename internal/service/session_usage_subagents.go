@@ -142,7 +142,9 @@ func combineSubagentUsageFromRows(
 		out.HasTokenData = true
 	}
 	usageRowsCovered := sessionUsageRowsCoverTokens(
-		rootID, root.HasTokenData, descendants, usageRowsBySession,
+		rootID,
+		rootStoredOutputTokens > 0 || root.PeakContextTokens > 0,
+		descendants, usageRowsBySession,
 		discardedContributingSessions)
 	out.HasCost = contributing && allPriced && outputCostCovered &&
 		usageRowsCovered
@@ -198,7 +200,7 @@ func combinedOutputTokens(
 // reconciliation alone cannot establish complete cost coverage.
 func sessionUsageRowsCoverTokens(
 	rootID string,
-	rootHasTokenData bool,
+	rootHasPositiveTokens bool,
 	descendants []db.Session,
 	usageRowsBySession map[string]struct{},
 	discardedContributingSessions map[string]struct{},
@@ -210,13 +212,13 @@ func sessionUsageRowsCoverTokens(
 		_, ok := discardedContributingSessions[id]
 		return ok
 	}
-	if rootHasTokenData && !hasRows(rootID) {
+	if rootHasPositiveTokens && !hasRows(rootID) {
 		return false
 	}
 	for _, descendant := range descendants {
-		hasTokenData := descendant.HasTotalOutputTokens ||
-			descendant.HasPeakContextTokens
-		if hasTokenData && !hasRows(descendant.ID) {
+		hasPositiveTokens := descendant.TotalOutputTokens > 0 ||
+			descendant.PeakContextTokens > 0
+		if hasPositiveTokens && !hasRows(descendant.ID) {
 			return false
 		}
 	}

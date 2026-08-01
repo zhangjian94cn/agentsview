@@ -269,6 +269,46 @@ func TestSessionUsageWithSubagentsMarksRowlessContextIncomplete(t *testing.T) {
 		"priced parent rows do not cover a rowless subagent's context tokens")
 }
 
+func TestSessionUsageWithSubagentsAllowsExplicitZeroValuedSubagent(t *testing.T) {
+	d := dbtest.OpenTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, d.UpsertModelPricing([]db.ModelPricing{{
+		ModelPattern:  "test-opus",
+		InputPerMTok:  money.MustParseDollars("2.0"),
+		OutputPerMTok: money.MustParseDollars("10.0"),
+	}}), "UpsertModelPricing")
+
+	parentID := "claude:zero-valued-parent"
+	childID := "agent-zero-valued-child"
+	parent := parentID
+	seedSubagentSession(t, d, parentID, nil, "", 500)
+	started := subagentUsageDay + "T09:00:00Z"
+	dbtest.SeedSession(t, d, childID, "proj", func(s *db.Session) {
+		s.Agent = "claude"
+		s.StartedAt = &started
+		s.EndedAt = &started
+		s.ParentSessionID = &parent
+		s.RelationshipType = "subagent"
+		s.HasTotalOutputTokens = true
+		s.HasPeakContextTokens = true
+	})
+	dbtest.SeedMessages(t, d,
+		usageMessage(parentID, 0, "10:00:00", "m-priced", 1000, 500),
+	)
+
+	got, err := service.SessionUsageWithSubagents(ctx, d, parentID, true)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	assert.Equal(t, 1, got.SubagentCount)
+	assert.True(t, got.HasTokenData,
+		"explicit zero-valued token metadata remains present")
+	assert.True(t, got.HasCost,
+		"zero-valued child metadata does not make parent cost incomplete")
+	assert.Equal(t, money.MustParseDollars("0.007"), got.Cost)
+}
+
 func TestSessionUsageWithSubagentsIgnoresZeroRowForContextCoverage(t *testing.T) {
 	tests := []struct {
 		name      string
